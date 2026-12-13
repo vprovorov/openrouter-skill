@@ -1,0 +1,38 @@
+{
+  "_comment": "Model preferences for the openrouter skill. Each task uses a family (a regex over model ids; the newest matching model by release date wins, so new versions are picked up automatically) or a pinned exact model id. Pin with \"model\" to stop auto-updates for that task.",
+
+  "families": {
+    "nano-banana":  {"match": "^google/gemini-nano-banana-[0-9.]+$", "catalog": "image"},
+    "gpt-image":    {"match": "^openai/gpt-image-[0-9.]+-sunburst$", "catalog": "image"},
+    "gpt-image-fast": {"match": "^openai/gpt-image-[0-9.]+-flare$", "catalog": "image"},
+    "flux":         {"match": "^black-forest-labs/flux-[0-9]+(-[0-9]+)?-image$", "catalog": "image"},
+    "seedream":     {"match": "^bytedance-seed/seedream-[0-9]+(-[0-9]+)?$", "catalog": "image"},
+    "recraft-vector": {"match": "^recraft/recraft-v[0-9.]+-pro-vector$", "catalog": "image"},
+
+    "gemini-omni":  {"match": "^google/gemini-omni-[0-9.]+-flash$", "catalog": "video"},
+    "veo":          {"match": "^google/veo-[0-9.]+$", "catalog": "video"},
+    "veo-fast":     {"match": "^google/veo-[0-9.]+-fast$", "catalog": "video"},
+    "seedance":     {"match": "^bytedance/seedance-[0-9.]+$", "catalog": "video"},
+    "flux-video":   {"match": "^black-forest-labs/flux-[0-9]+(-[0-9]+)?-video$", "catalog": "video"},
+
+    "eleven":       {"match": "^elevenlabs/eleven-v[0-9]+$", "catalog": "tts"},
+    "gemini-tts":   {"match": "^google/gemini-[0-9.]+-flash-tts$", "catalog": "tts"},
+
+    "scribe":       {"match": "^elevenlabs/scribe-v[0-9]+$", "catalog": "stt"},
+    "gemini-transcribe": {"match": "^google/gemini-[0-9.]+-transcribe$", "catalog": "stt"},
+    "gpt-transcribe": {"match": "^openai/gpt-transcribe$", "catalog": "stt"},
+
+    "lyria":        {"match": "^google/lyria-[0-9.]+-pro(-preview)?$", "catalog": "chat"},
+    "lyria-clip":   {"match": "^google/lyria-[0-9.]+-clip(-preview)?$", "catalog": "chat"}
+  },
+
+  "tasks": {
+    "image":      {"family": "nano-banana", "resolution": "1K", "aspect_ratio": "1:1", "output_format": "png"},
+    "video":      {"family": "gemini-omni", "resolution": "1080p", "aspect_ratio": "16:9", "duration": 8, "generate_audio": true},
+    "tts":        {"family": "eleven", "response_format": "mp3", "voices": {"elevenlabs/": "george", "google/": "Kore"}},
+    "transcribe": {"family": "scribe", "response_format": "json"},
+    "music":      {"family": "lyria"},
+    "chat":       {"model": "openrouter/auto"},
+    "embed":      {"model": "cohere/embed-5-pro"}
+  }
+}

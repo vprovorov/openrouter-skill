@@ -1,0 +1,197 @@
+# OpenRouter skill for Claude
+
+Give Claude one skill that generates **images, video, speech, music and
+transcripts**, chats with any model about images, PDFs, audio or video, and
+calls any other [OpenRouter](https://openrouter.ai) endpoint. Add your
+OpenRouter key once and ask in plain language:
+
+> "Make a 16:9 poster of a lighthouse in a storm, 2K"
+> "Turn this photo into a 6 second video with sound"
+> "Read this paragraph aloud in a calm female voice"
+> "Transcribe meeting.m4a with speaker labels"
+> "Compose a 30 second upbeat synthwave intro"
+
+The skill never pins a model version. It keeps **model families** (Nano
+Banana, GPT Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) and reads
+OpenRouter's live catalog to use the newest model in each family. When a
+provider ships a new version, you get it without updating the skill.
+
+This is a community project. It is not made or endorsed by OpenRouter or
+Anthropic.
+
+## What it can do
+
+| Capability | Default family (newest model wins) | Examples of other families |
+|---|---|---|
+| Images: create, edit, transparent PNG, SVG | `nano-banana` (Google) | `gpt-image`, `gpt-image-fast`, `flux`, `seedream`, `recraft-vector` |
+| Video: text, first/last frame, references, edit, extend | `gemini-omni` (Google) | `veo`, `veo-fast`, `seedance`, `flux-video` |
+| Speech: voices, directions, multi-speaker, voice cloning | `eleven` (ElevenLabs) | `gemini-tts` |
+| Transcription: languages, diarization, timestamps | `scribe` (ElevenLabs) | `gemini-transcribe`, `gpt-transcribe` |
+| Music | `lyria` (Google) | `lyria-clip` |
+| Chat with attachments | `openrouter/auto` | any of 400+ models |
+| Embeddings, rerank, image jobs, anything else | | `raw` command |
+
+Run `resolve` to see which exact model each family points to today.
+
+## Install
+
+### Claude Code (from GitHub)
+
+```bash
+claude plugin marketplace add vprovorov/openrouter-skill
+claude plugin install openrouter@openrouter-skill
+```
+
+Updates arrive with `claude plugin marketplace update openrouter-skill`.
+
+### Claude apps (web, desktop, mobile)
+
+1. Download `openrouter-plugin.zip` from the latest release (or zip the
+   `plugins/openrouter` folder yourself).
+2. In Claude, open **Plugins** in the sidebar (claude.ai/plugins), select
+   **Add**, then **Upload plugin**, and choose the zip.
+
+Older layouts show **Customize > Skills > + > Upload a skill** instead. There,
+upload a zip of the `plugins/openrouter/skills/openrouter` folder.
+
+### Any agent that reads skills
+
+Copy `plugins/openrouter/skills/openrouter` into your skills directory, for
+example `~/.claude/skills/openrouter`. It needs only Python 3.9+, no packages.
+
+## Add your OpenRouter key
+
+Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
+and add credits. Then choose one:
+
+**Network secret (recommended in Claude cloud sessions).** The key stays
+outside the session and Claude never sees it. In the cloud environment's
+settings open **Network secrets**, select **Add secret**, and set:
+
+- Allowed websites: `openrouter.ai` and `*.openrouter.ai`
+- Header name `Authorization`, prefix `Bearer`, value: your key
+
+When the skill finds no key locally, it sends requests without an
+Authorization header and the secret is attached on the way out.
+
+**Environment variable.** `OPENROUTER_API_KEY=sk-or-v1-...`
+
+**`.env` file** in the folder you work in:
+
+```
+OPENROUTER_API_KEY=sk-or-v1-...
+```
+
+Check the setup by asking Claude to "run the OpenRouter doctor", or run:
+
+```bash
+python3 scripts/openrouter.py doctor
+```
+
+Do not paste the key into a chat.
+
+## Choose your own defaults
+
+You never need to edit the skill. Put only the settings you want to change in
+a user config, at `~/.config/openrouter-skill/config.json`, at the path in
+`OPENROUTER_SKILL_CONFIG`, or as `openrouter.config.json` in your working
+folder:
+
+```json
+{
+  "tasks": {
+    "image": {"family": "gpt-image", "resolution": "2K", "aspect_ratio": "16:9"},
+    "video": {"family": "veo", "duration": 6, "generate_audio": false},
+    "tts":   {"family": "gemini-tts", "voices": {"google/": "Puck"}}
+  },
+  "families": {
+    "hailuo": {"match": "^minimax/hailuo-[0-9.]+$", "catalog": "video"}
+  }
+}
+```
+
+Or set one environment variable per task, which also works in cloud
+environments where files do not persist:
+
+```bash
+OPENROUTER_IMAGE_MODEL=flux
+OPENROUTER_VIDEO_MODEL=google/veo-3.1-fast     # pinned: no auto-update
+OPENROUTER_TTS_MODEL=latest:elevenlabs         # newest ElevenLabs voice model
+```
+
+A model setting can be:
+
+| Form | Meaning |
+|---|---|
+| `nano-banana` or `family:nano-banana` | newest model matching the family's regex |
+| `latest:bytedance` | newest model from a vendor in that task's catalog |
+| `openai/gpt-image-2.6-sunburst` | exactly this model, never auto-updated |
+
+### How "newest" is decided
+
+A family is a regular expression over OpenRouter model ids, plus the catalog
+it lives in (`image`, `video`, `tts`, `stt`, `chat`, `embed`). Among the
+matches, the one with the highest version number in its name wins
+(`nano-banana-3` beats `nano-banana-2.1`), and release date breaks ties.
+Batch and variant ids with a `:` suffix are skipped. Set `"rank": "created"`
+on a family to rank purely by release date. The catalog is cached for six
+hours; `--refresh` reloads it. When a family moves to a new model the skill
+prints `UPDATE: family 'x' now resolves to ...`.
+
+## Command line
+
+Claude runs the script for you, but it works on its own too:
+
+```bash
+S=plugins/openrouter/skills/openrouter/scripts/openrouter.py
+
+python3 $S image "isometric tiny greenhouse, soft light" --aspect 4:3 --resolution 2K
+python3 $S image "remove the background" --ref product.jpg --transparent
+python3 $S image "flat fox logo" --model recraft-vector --format svg
+python3 $S video "drone shot over autumn forest at sunrise" --duration 8 --aspect 16:9
+python3 $S video "she turns and smiles" --first-frame portrait.png --model veo
+python3 $S tts "Welcome back!" --voice sarah --instructions "warm, upbeat"
+python3 $S transcribe interview.mp3 --diarize --language en --out interview.json
+python3 $S music "lo-fi hip hop, 80 bpm, rainy evening, instrumental"
+python3 $S chat "What is in this chart?" --file chart.png --model latest:anthropic
+python3 $S models video --limit 10
+python3 $S resolve
+python3 $S raw GET /credits
+```
+
+Every generation command accepts `--model`, `--out`, `--dry-run` (print the
+request without spending credits), `--refresh` and `--extra '{"any": "json"}'`
+for provider-specific options. Settings the chosen model does not support are
+dropped or moved to the nearest allowed value, with a note.
+
+## Costs and privacy
+
+You pay OpenRouter for what you generate; the script prints `COST:` when
+OpenRouter reports it. Video and 4K or 8K images are the expensive ones.
+Prompts and files go to OpenRouter and the model provider it routes to;
+see OpenRouter's privacy settings for provider data policies. The script talks
+only to `openrouter.ai` (and the download links OpenRouter returns) and never
+prints your key.
+
+## Repository layout
+
+```
+.claude-plugin/marketplace.json          marketplace with one plugin
+plugins/openrouter/.claude-plugin/       plugin manifest and icon
+plugins/openrouter/skills/openrouter/
+  SKILL.md                               instructions Claude follows
+  config.json                            built-in families and defaults
+  scripts/openrouter.py                  the CLI (standard library only)
+```
+
+Contributions of new families are welcome: add them to `config.json` with a
+regex that matches only one model line, and check them with `resolve`.
+
+## Contributors
+
+- Vladimir Provorov
+- Claude Opus (Anthropic)
+
+## License
+
+MIT

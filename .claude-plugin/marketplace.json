@@ -1,0 +1,14 @@
+{
+  "name": "openrouter-skill",
+  "description": "Unofficial OpenRouter media skill: images, video, speech, transcription, music and more, always on the newest models",
+  "owner": {
+    "name": "Vladimir Provorov"
+  },
+  "plugins": [
+    {
+      "name": "openrouter",
+      "source": "./plugins/openrouter",
+      "description": "Generate images, video, speech, music and transcripts through OpenRouter with auto-updating model families"
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+# openrouter plugin
+
+One skill that lets Claude generate images, video, speech, music and
+transcripts, chat with any model about images, PDFs, audio or video, and call
+any other OpenRouter endpoint. Model choices are families (Nano Banana, GPT
+Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) that resolve to the
+newest model in OpenRouter's live catalog, so new releases are used without
+updating the plugin.
+
+## Install
+
+In Claude Code:
+
+```
+/plugin install openrouter --marketplace vprovorov/openrouter-skill
+```
+
+In the Claude apps, upload `openrouter-plugin.zip` from the latest release under Plugins > Add > Upload plugin.
+
+## Setup
+
+Add an OpenRouter key in one of three ways:
+
+- a network secret for `openrouter.ai` and `*.openrouter.ai` (header
+  `Authorization`, prefix `Bearer`) in a Claude cloud environment, so Claude
+  never sees the key;
+- the `OPENROUTER_API_KEY` environment variable;
+- a `.env` file with `OPENROUTER_API_KEY=...` in the working folder.
+
+Then ask Claude to run the OpenRouter doctor to confirm the key works.
+
+## Use
+
+Ask in plain language: "make a 16:9 poster of ...", "animate this photo",
+"read this aloud", "transcribe this recording", "compose a short jingle".
+Change defaults with `~/.config/openrouter-skill/config.json` or
+`OPENROUTER_<TASK>_MODEL` environment variables. See the repository README for
+the full guide. Not affiliated with OpenRouter or Anthropic. MIT license.

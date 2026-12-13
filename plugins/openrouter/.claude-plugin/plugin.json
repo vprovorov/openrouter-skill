@@ -1,0 +1,10 @@
+{
+  "name": "openrouter",
+  "version": "1.0.0",
+  "description": "Generate images, video, speech, music and transcripts through OpenRouter. Model families auto-update to the newest release.",
+  "author": {
+    "name": "Vladimir Provorov"
+  },
+  "license": "MIT",
+  "keywords": ["openrouter", "image-generation", "video-generation", "text-to-speech", "speech-to-text", "music"]
+}

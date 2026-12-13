@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""openrouter.py: one CLI for every kind of OpenRouter generation.
+
+Images, video, speech (TTS), transcription (STT), music, chat with attachments,
+embeddings, and raw calls to any OpenRouter endpoint. Standard library only.
+
+Models are chosen per task from *families*: a family is a regex over model ids,
+and the newest matching model (by release date in OpenRouter's live catalog)
+wins. When a provider ships a new version, the skill uses it automatically.
+
+API key lookup (first hit wins):
+  1. --key-file PATH
+  2. OPENROUTER_API_KEY environment variable
+  3. .env / openrouter_key.txt in the current folder
+  4. none: requests go out without an Authorization header, so a network
+     secret (for example a Claude cloud environment's secret for
+     openrouter.ai) can attach the key on the way out.
+
+Preferences (first hit wins, per setting):
+  CLI flags > OPENROUTER_<TASK>_MODEL env vars > user config file >
+  built-in config.json next to this script.
+User config file: $OPENROUTER_SKILL_CONFIG, ~/.config/openrouter-skill/config.json,
+or ./openrouter.config.json. It only needs the keys you want to change.
+
+Run `openrouter.py --help` or `openrouter.py <command> --help`.
+"""
+import argparse, base64, json, mimetypes, os, re, struct, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+VERSION = "1.0.0"
+API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
+HERE = Path(__file__).resolve().parent
+SKILL_DIR = HERE.parent
+CACHE_DIR = Path(os.environ.get("OPENROUTER_SKILL_CACHE", Path.home() / ".cache" / "openrouter-skill"))
+CATALOG_TTL = 6 * 3600
+CATALOGS = {
+    "image": "/images/models",
+    "video": "/videos/models",
+    "tts":   "/audio/speech/models",
+    "stt":   "/audio/transcriptions/models",
+    "chat":  "/models",
+    "embed": "/embeddings/models",
+}
+TASK_CATALOG = {"image": "image", "video": "video", "tts": "tts", "transcribe": "stt",
+                "music": "chat", "chat": "chat", "embed": "embed"}
+APP_HEADERS = {"HTTP-Referer": "https://github.com/topics/claude-skills", "X-Title": "openrouter-skill"}
+
+
+def note(msg):  print(msg, file=sys.stderr)
+def die(msg, code=1):
+    print(f"ERROR: {msg}", file=sys.stderr); sys.exit(code)
+
+
+# ---------------------------------------------------------------- config
+
+def _deep_merge(a, b):
+    out = dict(a)
+    for k, v in (b or {}).items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+def user_config_paths():
+    paths = []
+    if os.environ.get("OPENROUTER_SKILL_CONFIG"): paths.append(Path(os.environ["OPENROUTER_SKILL_CONFIG"]))
+    paths += [Path.home() / ".config" / "openrouter-skill" / "config.json", Path.cwd() / "openrouter.config.json"]
+    return paths
+
+def load_config():
+    try: cfg = json.loads((SKILL_DIR / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e: die(f"cannot read built-in config.json: {e}")
+    for p in user_config_paths():
+        if p.is_file():
+            try: user = json.loads(p.read_text(encoding="utf-8"))
+            except ValueError as e: die(f"{p} is not valid JSON: {e}")
+            for task, t in (user.get("tasks") or {}).items():  # a user's family replaces a built-in pin and vice versa
+                base = cfg.setdefault("tasks", {}).setdefault(task, {})
+                if "family" in t: base.pop("model", None)
+                if "model" in t: base.pop("family", None)
+            cfg = _deep_merge(cfg, user)
+            cfg.setdefault("_sources", []).append(str(p))
+    for task in list(cfg.get("tasks", {})):
+        env = os.environ.get(f"OPENROUTER_{task.upper()}_MODEL")
+        if env:
+            cfg["tasks"][task] = dict(cfg["tasks"][task])
+            cfg["tasks"][task].pop("family", None); cfg["tasks"][task].pop("model", None)
+            cfg["tasks"][task]["spec"] = env
+    return cfg
+
+
+# ---------------------------------------------------------------- auth & http
+
+def _read_kv(path, var="OPENROUTER_API_KEY"):
+    try: lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError: return None
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "): line = line[7:]
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            if k.strip() == var and v.strip(): return v.strip().strip('"').strip("'")
+    plain = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+    return plain[0] if len(plain) == 1 and "=" not in plain[0] else None
+
+def find_key(key_file=None):
+    if key_file:
+        v = _read_kv(key_file)
+        if not v: die(f"no key found in {key_file}")
+        return v, f"file {key_file}"
+    v = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if v: return v, "OPENROUTER_API_KEY env var"
+    for name in (".env", "openrouter_key.txt", ".openrouter_key"):
+        p = Path.cwd() / name
+        if p.is_file():
+            v = _read_kv(p)
+            if v: return v, f"./{name}"
+    return None, "none (relying on a network secret to add it)"
+
+class Http:
+    def __init__(self, key):
+        self.key = key
+
+    def headers(self, extra=None, auth=True):
+        h = dict(APP_HEADERS)
+        if auth and self.key: h["Authorization"] = f"Bearer {self.key}"
+        h.update(extra or {})
+        return h
+
+    def request(self, method, url, body=None, headers=None, auth=True, timeout=600, stream=False):
+        if not url.startswith("http"): url = API + url
+        data = None
+        hdrs = self.headers(headers, auth)
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")[:2000]
+            hint = ""
+            if e.code == 401:
+                hint = ("\nHINT: OpenRouter did not receive a valid key. Set OPENROUTER_API_KEY, put it in a "
+                        ".env file, or add a network secret for openrouter.ai and *.openrouter.ai "
+                        "(header Authorization, prefix Bearer). Run `openrouter.py doctor` to check.")
+            elif e.code == 402:
+                hint = "\nHINT: the account is out of credits for this request."
+            die(f"HTTP {e.code} from {url}\n{text}{hint}")
+        except urllib.error.URLError as e:
+            die(f"cannot reach {url}: {e.reason}")
+        return resp if stream else resp.read()
+
+    def json(self, method, url, body=None, **kw):
+        raw = self.request(method, url, body, **kw)
+        try: return json.loads(raw)
+        except ValueError: die(f"expected JSON from {url}, got: {raw[:300]!r}")
+
+
+# ---------------------------------------------------------------- catalog & model resolution
+
+def catalog(http, name, refresh=False):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    f = CACHE_DIR / f"catalog_{name}.json"
+    if not refresh and f.is_file() and time.time() - f.stat().st_mtime < CATALOG_TTL:
+        try: return json.loads(f.read_text())
+        except ValueError: pass
+    data = http.json("GET", CATALOGS[name], auth=False, timeout=60)
+    models = data.get("data", data) if isinstance(data, dict) else data
+    f.write_text(json.dumps(models))
+    return models
+
+def _state():
+    f = CACHE_DIR / "resolved.json"
+    try: return json.loads(f.read_text())
+    except (OSError, ValueError): return {}
+
+def _save_state(s):
+    try: CACHE_DIR.mkdir(parents=True, exist_ok=True); (CACHE_DIR / "resolved.json").write_text(json.dumps(s, indent=1))
+    except OSError: pass
+
+def version_of(model_id):
+    """Numbers in the model name, e.g. 'google/gemini-3.1-flash-tts' -> (3, 1). Long date-like
+    numbers are ignored so a dated snapshot does not outrank a newer version."""
+    name = model_id.split("/", 1)[-1]
+    return tuple(int(n) for n in re.findall(r"\d+", name) if len(n) < 6)
+
+def rank_key(m, rank="version"):
+    created = m.get("created") or 0
+    return (created, m["id"]) if rank == "created" else (version_of(m["id"]), created, m["id"])
+
+def resolve_family(http, cfg, fam_name, cat_name, refresh=False):
+    fam = cfg.get("families", {}).get(fam_name)
+    if not fam: die(f"unknown family '{fam_name}'. Known: {', '.join(sorted(cfg.get('families', {})))}")
+    rx = re.compile(fam["match"])
+    cat = fam.get("catalog", cat_name)
+    hits = [m for m in catalog(http, cat, refresh) if ":" not in m["id"] and rx.search(m["id"])]
+    if not hits: die(f"family '{fam_name}' ({fam['match']}) matches no model in the {cat} catalog")
+    best = max(hits, key=lambda m: rank_key(m, fam.get("rank", "version")))
+    st = _state(); prev = st.get(fam_name)
+    if prev and prev != best["id"]:
+        note(f"UPDATE: family '{fam_name}' now resolves to {best['id']} (was {prev}).")
+    if prev != best["id"]: st[fam_name] = best["id"]; _save_state(st)
+    return best["id"]
+
+def resolve_latest(http, vendor, cat_name, refresh=False):
+    hits = [m for m in catalog(http, cat_name, refresh) if ":" not in m["id"] and m["id"].startswith(vendor.rstrip("/") + "/")]
+    if not hits: die(f"no {cat_name} model from vendor '{vendor}'")
+    return max(hits, key=lambda m: rank_key(m, "created"))["id"]
+
+def resolve_model(http, cfg, task, override=None, refresh=False):
+    """override / task config -> exact model id. Accepts an exact id, 'family:NAME', a bare family
+    name, or 'latest:VENDOR' (newest model from that vendor in the task's catalog)."""
+    cat = TASK_CATALOG[task]
+    tcfg = cfg.get("tasks", {}).get(task, {})
+    spec = override or tcfg.get("spec") or tcfg.get("model") or (f"family:{tcfg['family']}" if tcfg.get("family") else None)
+    if not spec: die(f"no model configured for task '{task}'; pass --model")
+    if spec.startswith("family:"): return resolve_family(http, cfg, spec[7:], cat, refresh)
+    if spec.startswith("latest:"): return resolve_latest(http, spec[7:], cat, refresh)
+    if spec in cfg.get("families", {}): return resolve_family(http, cfg, spec, cat, refresh)
+    return spec
+
+def model_record(http, cat, model_id):
+    for m in catalog(http, cat):
+        if m["id"] == model_id: return m
+    return None
+
+
+# ---------------------------------------------------------------- file helpers
+
+AUDIO_EXT = {".mp3": "mp3", ".wav": "wav", ".flac": "flac", ".m4a": "m4a", ".ogg": "ogg", ".webm": "webm",
+             ".aac": "aac", ".opus": "opus", ".aiff": "aiff", ".mp4": "mp4", ".pcm": "pcm"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic"}
+VIDEO_EXT = {".mp4", ".mov", ".webm", ".mpeg", ".mkv", ".avi"}
+EXT_FOR_MIME = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif",
+                "image/svg+xml": ".svg", "video/mp4": ".mp4", "video/webm": ".webm", "audio/mpeg": ".mp3",
+                "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/flac": ".flac", "audio/ogg": ".ogg"}
+
+def to_data_url(ref):
+    if ref.startswith(("http://", "https://", "data:")): return ref
+    p = Path(ref).expanduser()
+    if not p.is_file(): die(f"file not found: {ref}")
+    mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+
+def kind_of(ref):
+    s = Path(ref.split("?")[0]).suffix.lower()
+    if ref.startswith("data:"): s = "." + ref[5:].split("/")[0]
+    if s in IMAGE_EXT or s == ".image": return "image"
+    if s in VIDEO_EXT or s == ".video": return "video"
+    if s in AUDIO_EXT or s == ".audio": return "audio"
+    if s == ".pdf": return "pdf"
+    return "image"
+
+def out_path(arg, default_stem, ext, index=None, count=1):
+    p = Path(arg) if arg else Path.cwd() / f"{default_stem}_{int(time.time())}{ext}"
+    if not p.suffix: p = p.with_suffix(ext)
+    if count > 1 and index is not None: p = p.with_name(f"{p.stem}_{index + 1}{p.suffix}")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+def sniff_ext(raw, fallback):
+    if raw[:4] == b"RIFF": return ".wav"
+    if raw[:3] == b"ID3" or raw[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"): return ".mp3"
+    if raw[:4] == b"fLaC": return ".flac"
+    if raw[:4] == b"OggS": return ".ogg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n": return ".png"
+    if raw[:3] == b"\xff\xd8\xff": return ".jpg"
+    if raw[4:8] == b"ftyp": return ".mp4"
+    return fallback
+
+def wav_wrap(pcm, rate=24000, channels=1, bits=16):
+    br = rate * channels * bits // 8
+    return (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, channels, rate, br, channels * bits // 8, bits) +
+            b"data" + struct.pack("<I", len(pcm)) + pcm)
+
+def merge_extra(body, extra):
+    if not extra: return body
+    try: add = json.loads(Path(extra).read_text() if Path(extra).is_file() else extra)
+    except ValueError as e: die(f"--extra is not valid JSON: {e}")
+    return _deep_merge(body, add)
+
+def pick(val, allowed, label, model):
+    """Keep val if the model allows it; otherwise warn and drop (model default applies)."""
+    if val is None or not allowed: return val
+    allowed_s = [str(a) for a in allowed]
+    if str(val) in allowed_s: return val
+    note(f"NOTE: {model} does not support {label}={val}; allowed: {', '.join(allowed_s)}. Using the model default.")
+    return None
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_image(http, cfg, a):
+    t = cfg["tasks"].get("image", {})
+    model = resolve_model(http, cfg, "image", a.model, a.refresh)
+    rec = model_record(http, "image", model) or {}
+    sp = rec.get("supported_parameters", {}) or {}
+    allowed = lambda k: (sp.get(k) or {}).get("values")
+    body = {"model": model, "prompt": a.prompt}
+    params = {
+        "aspect_ratio": a.aspect or t.get("aspect_ratio"),
+        "resolution": a.resolution or t.get("resolution"),
+        "output_format": a.format or t.get("output_format"),
+        "quality": a.quality or t.get("quality"),
+        "background": "transparent" if a.transparent else a.background,
+    }
+    for k, v in params.items():
+        if v is None: continue
+        if sp and k not in sp:
+            if k in ("aspect_ratio", "resolution", "background") and (a.__dict__.get(k) or (k == "background" and a.transparent)):
+                note(f"NOTE: {model} has no '{k}' setting; ignoring it.")
+            continue
+        v = pick(v, allowed(k), k, model)
+        if v is not None: body[k] = v
+    if body.get("background") == "transparent" and body.get("output_format") not in (None, "png", "webp"):
+        body["output_format"] = "png"
+    if a.n: body["n"] = a.n
+    if a.seed is not None: body["seed"] = a.seed
+    if a.ref: body["input_references"] = [{"type": "image_url", "image_url": {"url": to_data_url(r)}} for r in a.ref]
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    note(f"Generating image with {model} ...")
+    res = http.json("POST", "/images", body, timeout=900)
+    items = res.get("data") or []
+    if not items: die(f"no image returned: {json.dumps(res)[:800]}")
+    for i, it in enumerate(items):
+        if it.get("b64_json"): raw = base64.b64decode(it["b64_json"])
+        elif it.get("url"): raw = http.request("GET", it["url"], auth=False)
+        else: continue
+        ext = EXT_FOR_MIME.get(it.get("media_type", ""), sniff_ext(raw, ".png"))
+        p = out_path(a.out, "image", ext, i, len(items)); p.write_bytes(raw)
+        extra = f" layer={it['layer'].get('name')}" if it.get("layer") else ""
+        print(f"SAVED: {p} ({len(raw)} bytes){extra}")
+    print(f"MODEL_USED: {model}")
+    _print_usage(res)
+
+def cmd_video(http, cfg, a):
+    t = cfg["tasks"].get("video", {})
+    model = resolve_model(http, cfg, "video", a.model, a.refresh)
+    rec = model_record(http, "video", model) or {}
+    body = {"model": model}
+    if a.prompt: body["prompt"] = a.prompt
+    want, durs = a.duration or t.get("duration"), [d for d in (rec.get("supported_durations") or []) if d > 0]
+    dur = want
+    if want and durs and want not in durs:
+        dur = min(durs, key=lambda d: (abs(d - want), d))
+        note(f"NOTE: {model} cannot do {want}s; using {dur}s (allowed: {min(durs)}-{max(durs)}s).")
+    res_ = pick(a.resolution or t.get("resolution"), rec.get("supported_resolutions"), "resolution", model)
+    asp = pick(a.aspect or t.get("aspect_ratio"), rec.get("supported_aspect_ratios"), "aspect_ratio", model)
+    q = pick(a.quality, rec.get("supported_qualities"), "quality", model)
+    for k, v in (("duration", dur), ("resolution", res_), ("aspect_ratio", asp), ("quality", q)):
+        if v is not None: body[k] = v
+    audio = t.get("generate_audio") if a.audio is None else a.audio
+    if audio is not None and rec.get("generate_audio") is not False: body["generate_audio"] = audio
+    if a.seed is not None: body["seed"] = a.seed
+    frames = []
+    if a.first_frame: frames.append({"type": "image_url", "image_url": {"url": to_data_url(a.first_frame)}, "frame_type": "first_frame"})
+    if a.last_frame: frames.append({"type": "image_url", "image_url": {"url": to_data_url(a.last_frame)}, "frame_type": "last_frame"})
+    if frames: body["frame_images"] = frames
+    refs = []
+    for r in a.ref or []:
+        k = kind_of(r); u = to_data_url(r)
+        refs.append({"type": "video_url", "video_url": {"url": u}} if k == "video" else
+                    {"type": "audio_url", "audio_url": {"url": u}} if k == "audio" else
+                    {"type": "image_url", "image_url": {"url": u}})
+    if refs: body["input_references"] = refs
+    if a.previous_job: body["previous_job_id"] = a.previous_job
+    if a.task: body["task"] = a.task
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    note(f"Submitting video job to {model} ...")
+    job = http.json("POST", "/videos", body, timeout=300)
+    print(f"JOB_ID: {job.get('id')}")
+    _wait_video(http, job, a)
+    print(f"MODEL_USED: {model}")
+
+def cmd_video_status(http, cfg, a):
+    job = http.json("GET", f"/videos/{a.job_id}")
+    if not job.get("polling_url"): job["polling_url"] = f"{API}/videos/{a.job_id}"
+    _wait_video(http, job, a)
+
+def _wait_video(http, job, a):
+    start = time.time(); last = None
+    while job.get("status") not in ("completed", "failed", "cancelled", "expired"):
+        if time.time() - start > a.max_wait:
+            print(f"PENDING: job {job.get('id')} still {job.get('status')}. Resume with: "
+                  f"openrouter.py video-status {job.get('id')} --out {a.out or '<file.mp4>'}")
+            return
+        time.sleep(a.poll)
+        job = http.json("GET", job["polling_url"])
+        line = f"{job.get('status')}/{job.get('status_detail') or ''} {job.get('progress') or ''}".strip()
+        if line != last: note(f"  {line}"); last = line
+    if job["status"] != "completed": die(f"video job {job['status']}: {job.get('error') or ''}")
+    urls = [(u, True) for u in job.get("unsigned_urls") or []] + [(u, False) for u in job.get("urls") or []]
+    if not urls: die(f"job completed but returned no URLs: {json.dumps(job)[:500]}")
+    n = max(len(job.get("unsigned_urls") or []), len(job.get("urls") or []))
+    for i in range(n):
+        raw = None
+        for u, auth in ((job.get("unsigned_urls") or [None] * n)[i], True), ((job.get("urls") or [None] * n)[i], False):
+            if not u: continue
+            try: raw = http.request("GET", u, auth=auth, timeout=900); break
+            except SystemExit: note(f"  download from {'unsigned' if auth else 'signed'} URL failed, trying the other")
+        if raw is None: die("could not download the video")
+        p = out_path(a.out, "video", sniff_ext(raw, ".mp4"), i, n); p.write_bytes(raw)
+        print(f"SAVED: {p} ({len(raw)} bytes)")
+    _print_usage(job)
+
+def cmd_tts(http, cfg, a):
+    t = cfg["tasks"].get("tts", {})
+    model = resolve_model(http, cfg, "tts", a.model, a.refresh)
+    rec = model_record(http, "tts", model) or {}
+    outs = rec.get("output_modalities") or [{}]
+    sp = (outs[0] or {}).get("supported_parameters", {}) or {}
+    text = Path(a.text_file).read_text(encoding="utf-8") if a.text_file else a.text
+    if a.script:
+        turns = json.loads(Path(a.script).read_text(encoding="utf-8"))
+        body = {"model": model, "input": turns}
+    else:
+        if not text: die("give the text to speak, or --text-file / --script")
+        body = {"model": model, "input": text}
+    voice = a.voice
+    if not voice and not a.script:
+        for prefix, v in (t.get("voices") or {}).items():
+            if model.startswith(prefix): voice = v; break
+        vals = (sp.get("voice") or {}).get("values")
+        if voice and vals and voice not in vals: voice = None
+        if not voice and vals: voice = vals[0]
+    if voice: body["voice"] = voice
+    fmts = (sp.get("response_format") or {}).get("values") or []
+    fmt = pick(a.format or t.get("response_format", "mp3"), fmts, "response_format", model)
+    if not fmt: fmt = next((f for f in ("mp3", "wav", "pcm") if f in fmts), fmts[0] if fmts else "mp3")
+    body["response_format"] = fmt
+    if a.instructions: body["instructions"] = a.instructions
+    if a.speed: body["speed"] = a.speed
+    if a.ref: body["input_references"] = [_audio_ref(r) for r in a.ref]
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    note(f"Synthesizing speech with {model}{' voice=' + voice if voice else ''} ...")
+    raw = http.request("POST", "/audio/speech", body, timeout=900)
+    if raw[:1] == b"{":
+        res = json.loads(raw)
+        if res.get("tracks"):
+            for i, tr in enumerate(res["tracks"]):
+                b = base64.b64decode(tr["audio"]) if tr.get("audio") else http.request("GET", tr["url"], auth=False)
+                p = out_path(a.out, f"track_{tr.get('type', i)}", sniff_ext(b, ".mp3"), i, len(res["tracks"])); p.write_bytes(b)
+                print(f"SAVED: {p} ({tr.get('type')})")
+            return print(f"MODEL_USED: {model}")
+        raw = base64.b64decode(res["audio"]) if res.get("audio") else http.request("GET", res["url"], auth=False)
+    if fmt == "pcm" and raw[:4] != b"RIFF": raw = wav_wrap(raw)
+    p = out_path(a.out, "speech", sniff_ext(raw, "." + fmt)); p.write_bytes(raw)
+    print(f"SAVED: {p} ({len(raw)} bytes)")
+    print(f"MODEL_USED: {model}")
+
+def _audio_ref(r):
+    if r.startswith(("http://", "https://")): return {"type": "input_audio", "input_audio": {"url": r}}
+    p = Path(r).expanduser()
+    if not p.is_file(): die(f"file not found: {r}")
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(p.read_bytes()).decode(),
+                                                   "format": AUDIO_EXT.get(p.suffix.lower(), "mp3")}}
+
+def cmd_transcribe(http, cfg, a):
+    t = cfg["tasks"].get("transcribe", {})
+    model = resolve_model(http, cfg, "transcribe", a.model, a.refresh)
+    if a.audio.startswith(("http://", "https://")):
+        ia = {"url": a.audio}
+    else:
+        p = Path(a.audio).expanduser()
+        if not p.is_file(): die(f"file not found: {a.audio}")
+        ia = {"data": base64.b64encode(p.read_bytes()).decode(), "format": AUDIO_EXT.get(p.suffix.lower(), p.suffix[1:] or "mp3")}
+    fmt = "verbose_json" if (a.verbose or a.diarize or a.timestamps) else t.get("response_format", "json")
+    body = {"model": model, "input_audio": ia, "response_format": fmt}
+    if a.language: body["language"] = a.language
+    if a.prompt: body["prompt"] = a.prompt
+    if a.diarize: body["diarize"] = True
+    if a.timestamps: body["timestamp_granularities"] = ["segment", "word"]
+    if a.keyterms: body["keyterms"] = a.keyterms
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    note(f"Transcribing with {model} ...")
+    res = http.json("POST", "/audio/transcriptions", body, timeout=1800)
+    if a.out:
+        p = out_path(a.out, "transcript", ".json" if fmt == "verbose_json" else ".txt")
+        p.write_text(json.dumps(res, ensure_ascii=False, indent=1) if p.suffix == ".json" else res.get("text", ""), encoding="utf-8")
+        print(f"SAVED: {p}")
+    print(res.get("text", ""))
+    print(f"MODEL_USED: {model}", file=sys.stderr)
+
+def cmd_music(http, cfg, a):
+    model = resolve_model(http, cfg, "music", a.model, a.refresh)
+    body = {"model": model, "messages": [{"role": "user", "content": a.prompt}],
+            "modalities": ["text", "audio"], "stream": True}
+    if a.audio_format: body["audio"] = {"format": a.audio_format}
+    if a.seed is not None: body["seed"] = a.seed
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    note(f"Generating music with {model} (can take a minute) ...")
+    resp = http.request("POST", "/chat/completions", body, stream=True, timeout=1200)
+    chunks, text = [], []
+    for line in resp:
+        s = line.decode("utf-8", "ignore").strip()
+        if not s.startswith("data: "): continue
+        if s[6:] == "[DONE]": break
+        try: ev = json.loads(s[6:])
+        except ValueError: continue
+        if ev.get("error"): die(f"provider error: {ev['error']}")
+        for ch in ev.get("choices") or []:
+            d = ch.get("delta") or ch.get("message") or {}
+            au = d.get("audio") or {}
+            if au.get("data"): chunks.append(au["data"])
+            if au.get("transcript"): text.append(au["transcript"])
+            if isinstance(d.get("content"), str): text.append(d["content"])
+            for im in d.get("images") or []:  # some providers return media as image-style parts
+                u = (im.get("image_url") or {}).get("url", "")
+                if u.startswith("data:audio"): chunks.append(u.split(",", 1)[1])
+    if not chunks: die("no audio returned. Model said: " + "".join(text)[:600])
+    raw = base64.b64decode("".join(chunks))
+    ext = sniff_ext(raw, ".pcm")
+    if ext == ".pcm": raw, ext = wav_wrap(raw, rate=a.pcm_rate, channels=a.pcm_channels), ".wav"
+    p = out_path(a.out, "music", ext); p.write_bytes(raw)
+    print(f"SAVED: {p} ({len(raw)} bytes)")
+    if text: print("TEXT: " + "".join(text)[:2000])
+    print(f"MODEL_USED: {model}")
+
+def cmd_chat(http, cfg, a):
+    model = resolve_model(http, cfg, "chat", a.model, a.refresh)
+    content = [{"type": "text", "text": a.prompt}]
+    for f in a.file or []:
+        k = kind_of(f)
+        if k == "audio" and not f.startswith("http"):
+            p = Path(f).expanduser()
+            content.append({"type": "input_audio", "input_audio": {"data": base64.b64encode(p.read_bytes()).decode(),
+                                                                   "format": AUDIO_EXT.get(p.suffix.lower(), "mp3")}})
+        elif k == "video": content.append({"type": "video_url", "video_url": {"url": to_data_url(f)}})
+        elif k == "pdf": content.append({"type": "file", "file": {"filename": Path(f).name, "file_data": to_data_url(f)}})
+        else: content.append({"type": "image_url", "image_url": {"url": to_data_url(f)}})
+    msgs = ([{"role": "system", "content": a.system}] if a.system else []) + \
+           [{"role": "user", "content": content if len(content) > 1 else a.prompt}]
+    body = {"model": model, "messages": msgs}
+    if a.max_tokens: body["max_tokens"] = a.max_tokens
+    if a.json_mode: body["response_format"] = {"type": "json_object"}
+    body = merge_extra(body, a.extra)
+    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+    res = http.json("POST", "/chat/completions", body, timeout=900)
+    msg = (res.get("choices") or [{}])[0].get("message", {})
+    out = msg.get("content") or ""
+    if isinstance(out, list): out = "".join(p.get("text", "") for p in out if isinstance(p, dict))
+    for i, im in enumerate(msg.get("images") or []):
+        u = (im.get("image_url") or {}).get("url", "")
+        if u.startswith("data:"):
+            raw = base64.b64decode(u.split(",", 1)[1]); p = out_path(None, "chat_image", sniff_ext(raw, ".png"), i, 2); p.write_bytes(raw)
+            print(f"SAVED: {p}")
+    if a.out: p = out_path(a.out, "answer", ".md"); p.write_text(out, encoding="utf-8"); print(f"SAVED: {p}")
+    print(out)
+    print(f"MODEL_USED: {res.get('model') or model}", file=sys.stderr)
+
+def cmd_embed(http, cfg, a):
+    model = resolve_model(http, cfg, "embed", a.model, a.refresh)
+    texts = list(a.text or [])
+    if a.text_file: texts += [l for l in Path(a.text_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not texts: die("give --text or --text-file")
+    body = merge_extra({"model": model, "input": texts}, a.extra)
+    if a.dry_run: return print(json.dumps(body, indent=2)[:2000])
+    res = http.json("POST", "/embeddings", body)
+    p = out_path(a.out, "embeddings", ".json"); p.write_text(json.dumps(res))
+    dims = len(res["data"][0]["embedding"]) if res.get("data") else 0
+    print(f"SAVED: {p} ({len(res.get('data', []))} vectors, {dims} dims)")
+    print(f"MODEL_USED: {model}")
+
+def cmd_raw(http, cfg, a):
+    body = None
+    if a.json: body = json.loads(Path(a.json).read_text() if Path(a.json).is_file() else a.json)
+    raw = http.request(a.method.upper(), a.path if a.path.startswith("http") else "/" + a.path.lstrip("/").removeprefix("api/v1/"),
+                       body, timeout=1800)
+    if a.out: p = out_path(a.out, "response", sniff_ext(raw, ".json")); p.write_bytes(raw); print(f"SAVED: {p}")
+    else:
+        try: print(json.dumps(json.loads(raw), indent=2, ensure_ascii=False)[:20000])
+        except ValueError: print(f"<{len(raw)} bytes of binary; use --out>")
+
+def cmd_models(http, cfg, a):
+    cats = [a.catalog] if a.catalog else list(CATALOGS)
+    for c in cats:
+        ms = [m for m in catalog(http, c, a.refresh) if ":" not in m["id"]]
+        if c == "chat" and not a.search and not a.output:
+            ms = [m for m in ms if (m.get("architecture") or {}).get("output_modalities", ["text"]) != ["text"]]
+        if a.output:
+            ms = [m for m in ms if a.output in ((m.get("architecture") or {}).get("output_modalities") or [])]
+        if a.search: ms = [m for m in ms if a.search.lower() in (m["id"] + " " + m.get("name", "")).lower()]
+        ms.sort(key=lambda m: -(m.get("created") or 0))
+        print(f"== {c} ({len(ms)} models{', non-text output only' if c == 'chat' and not a.search and not a.output else ''})")
+        for m in ms[: a.limit]:
+            day = time.strftime("%Y-%m-%d", time.gmtime(m["created"])) if m.get("created") else "          "
+            print(f"  {day}  {m['id']}")
+
+def cmd_resolve(http, cfg, a):
+    print("Task defaults:")
+    for task in cfg.get("tasks", {}):
+        if task not in TASK_CATALOG: continue
+        t = cfg["tasks"][task]
+        spec = t.get("spec") or t.get("model") or f"family:{t.get('family')}"
+        print(f"  {task:<11} {spec:<28} -> {resolve_model(http, cfg, task, None, a.refresh)}")
+    print("Families:")
+    for name, f in sorted(cfg.get("families", {}).items()):
+        try: mid = resolve_family(http, cfg, name, f.get("catalog", "chat"), a.refresh)
+        except SystemExit: mid = "(no match)"
+        print(f"  {name:<20} [{f.get('catalog')}] -> {mid}")
+    if cfg.get("_sources"): print("User config: " + ", ".join(cfg["_sources"]))
+
+def cmd_doctor(http, cfg, a):
+    key, src = find_key(a.key_file)
+    print(f"skill version: {VERSION}")
+    print(f"key source: {src}")
+    print(f"user config: {', '.join(cfg.get('_sources', [])) or 'none (built-in defaults)'}")
+    try:
+        info = http.json("GET", "/key", timeout=30)
+        d = info.get("data", info)
+        lim = d.get("limit_remaining")
+        print("auth: OK" + (f" (label: {d.get('label')})" if d.get("label") else "") +
+              (f", remaining limit: {lim}" if lim is not None else ""))
+    except SystemExit:
+        print("auth: FAILED (see error above)")
+        return
+    try:
+        c = http.json("GET", "/credits", timeout=30).get("data", {})
+        if c: print(f"credits: {c.get('total_credits', 0) - c.get('total_usage', 0):.2f} USD left")
+    except SystemExit:
+        pass
+
+def _redact(body):
+    s = json.dumps(body)
+    s = re.sub(r'"data:([^;"]+);base64,[^"]{80,}"', r'"data:\1;base64,<...>"', s)
+    s = re.sub(r'"data": "[A-Za-z0-9+/=]{200,}"', '"data": "<base64...>"', s)
+    return json.loads(s)
+
+def _print_usage(res):
+    u = res.get("usage") or {}
+    if u.get("cost") is not None: print(f"COST: ${u['cost']}")
+
+
+# ---------------------------------------------------------------- CLI
+
+def main():
+    ap = argparse.ArgumentParser(prog="openrouter.py", description="Generate images, video, speech, music, transcripts and more via OpenRouter.")
+    ap.add_argument("--version", action="version", version=VERSION)
+    ap.add_argument("--key-file", help="file holding OPENROUTER_API_KEY")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, prompt=True, out=True):
+        p.add_argument("--model", help="exact model id, family name, family:NAME, or latest:VENDOR")
+        if out: p.add_argument("--out", help="output file (extension picked automatically if missing)")
+        p.add_argument("--extra", help="JSON (or a JSON file) merged into the request body, for any provider-specific option")
+        p.add_argument("--refresh", action="store_true", help="refresh the cached model catalog first")
+        p.add_argument("--dry-run", action="store_true", help="print the request instead of sending it")
+
+    p = sub.add_parser("image", help="generate or edit an image"); p.add_argument("prompt")
+    p.add_argument("--aspect"); p.add_argument("--resolution", help="512 | 1K | 2K | 4K | 8K ... (model-dependent)")
+    p.add_argument("--format", help="png | jpeg | webp | svg | gif"); p.add_argument("--quality")
+    p.add_argument("--background", choices=["auto", "transparent", "opaque"]); p.add_argument("--transparent", action="store_true")
+    p.add_argument("--ref", action="append", help="reference image path or URL (repeatable); use for edits")
+    p.add_argument("--n", type=int); p.add_argument("--seed", type=int); common(p)
+
+    p = sub.add_parser("video", help="generate a video (async job; waits and downloads)"); p.add_argument("prompt", nargs="?")
+    p.add_argument("--duration", type=int); p.add_argument("--resolution"); p.add_argument("--aspect"); p.add_argument("--quality")
+    g = p.add_mutually_exclusive_group(); g.add_argument("--audio", dest="audio", action="store_true", default=None); g.add_argument("--no-audio", dest="audio", action="store_false")
+    p.add_argument("--first-frame"); p.add_argument("--last-frame")
+    p.add_argument("--ref", action="append", help="reference image/video/audio path or URL (repeatable)")
+    p.add_argument("--previous-job", help="job id to edit or extend"); p.add_argument("--task", choices=["generate", "edit", "extend"])
+    p.add_argument("--seed", type=int); p.add_argument("--max-wait", type=int, default=1200); p.add_argument("--poll", type=int, default=15); common(p)
+
+    p = sub.add_parser("video-status", help="resume waiting for a video job and download it"); p.add_argument("job_id")
+    p.add_argument("--out"); p.add_argument("--max-wait", type=int, default=1200); p.add_argument("--poll", type=int, default=15)
+
+    p = sub.add_parser("tts", help="text to speech"); p.add_argument("text", nargs="?")
+    p.add_argument("--text-file"); p.add_argument("--script", help="JSON list of turns [{text, voice, instructions}] for multi-speaker models")
+    p.add_argument("--voice"); p.add_argument("--format", help="mp3 | wav | pcm"); p.add_argument("--instructions"); p.add_argument("--speed", type=float)
+    p.add_argument("--ref", action="append", help="reference audio for voice cloning (path or URL)"); common(p)
+
+    p = sub.add_parser("transcribe", help="speech to text"); p.add_argument("audio", help="audio file path or URL")
+    p.add_argument("--language"); p.add_argument("--prompt"); p.add_argument("--diarize", action="store_true")
+    p.add_argument("--timestamps", action="store_true"); p.add_argument("--verbose", action="store_true"); p.add_argument("--keyterms", nargs="+"); common(p)
+
+    p = sub.add_parser("music", help="generate music (chat-completions audio models such as Lyria)"); p.add_argument("prompt")
+    p.add_argument("--audio-format"); p.add_argument("--seed", type=int)
+    p.add_argument("--pcm-rate", type=int, default=48000); p.add_argument("--pcm-channels", type=int, default=2); common(p)
+
+    p = sub.add_parser("chat", help="ask any model, optionally with image/PDF/audio/video attachments"); p.add_argument("prompt")
+    p.add_argument("--file", action="append"); p.add_argument("--system"); p.add_argument("--max-tokens", type=int)
+    p.add_argument("--json-mode", action="store_true"); common(p)
+
+    p = sub.add_parser("embed", help="text embeddings"); p.add_argument("--text", action="append"); p.add_argument("--text-file"); common(p)
+
+    p = sub.add_parser("raw", help="call any OpenRouter endpoint"); p.add_argument("method"); p.add_argument("path")
+    p.add_argument("--json", help="request body (JSON string or file)"); p.add_argument("--out")
+
+    p = sub.add_parser("models", help="list models in a catalog, newest first")
+    p.add_argument("catalog", nargs="?", choices=list(CATALOGS)); p.add_argument("--search"); p.add_argument("--output", help="filter chat models by output modality, e.g. audio")
+    p.add_argument("--limit", type=int, default=25); p.add_argument("--refresh", action="store_true")
+
+    p = sub.add_parser("resolve", help="show which model each task and family resolves to right now"); p.add_argument("--refresh", action="store_true")
+    sub.add_parser("doctor", help="check the key, auth and credits")
+
+    a = ap.parse_args()
+    cfg = load_config()
+    key, _ = find_key(a.key_file)
+    http = Http(key)
+    {"image": cmd_image, "video": cmd_video, "video-status": cmd_video_status, "tts": cmd_tts,
+     "transcribe": cmd_transcribe, "music": cmd_music, "chat": cmd_chat, "embed": cmd_embed,
+     "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor}[a.cmd](http, cfg, a)
+
+if __name__ == "__main__":
+    main()
