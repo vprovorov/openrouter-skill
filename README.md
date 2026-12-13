@@ -65,14 +65,26 @@ Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
 and add credits. Then choose one:
 
 **Network secret (recommended in Claude cloud sessions).** The key stays
-outside the session and Claude never sees it. In the cloud environment's
-settings open **Network secrets**, select **Add secret**, and set:
+outside the session and Claude never sees it. Secrets belong to a cloud
+environment, and every cloud session that uses that environment (web,
+desktop, mobile, scheduled tasks) gets them.
 
-- Allowed websites: `openrouter.ai` and `*.openrouter.ai`
-- Header name `Authorization`, prefix `Bearer`, value: your key
+1. Open any cloud session at [claude.ai/code](https://claude.ai/code).
+2. Select **⋯** next to the session title, then **More** > **Edit environment**.
+   The dialog shows which environment you are editing.
+3. Select **Network secrets** > **Add secret** and fill in:
+   - **Secret type:** Bearer
+   - **Allowed websites:** type `openrouter.ai`, press Enter, then type
+     `*.openrouter.ai` and press Enter (each host becomes a chip)
+   - **Path prefixes:** leave empty
+   - **Custom headers:** Header name `Authorization`, Prefix `Bearer`,
+     Value: your key
+4. Select **Add**. The secret is saved right away; you cannot view the value
+   again afterwards.
 
-When the skill finds no key locally, it sends requests without an
-Authorization header and the secret is attached on the way out.
+Start a new session in that environment and run `doctor` to confirm. When the
+skill finds no key locally, it sends requests without an Authorization header
+and the proxy attaches the secret on the way out.
 
 **Environment variable.** `OPENROUTER_API_KEY=sk-or-v1-...`
 
