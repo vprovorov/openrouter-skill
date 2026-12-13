@@ -12,7 +12,7 @@ API key lookup (first hit wins):
   1. --key-file PATH
   2. OPENROUTER_API_KEY environment variable
   3. .env / openrouter_key.txt in the current folder
-  4. the companion "openrouter-key" skill: a tiny skill that holds only a .env
+  4. the companion "openrouter-key" skill: a tiny skill that holds only key.env (or .env)
      file, made by `setup-key`. It lives apart from this skill, so updating
      this skill never loses the key (used in claude.ai chats, which have no
      secret store).
@@ -31,7 +31,7 @@ Run `openrouter.py --help` or `openrouter.py <command> --help`.
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -126,7 +126,7 @@ def find_key(key_file=None):
     return None, "none (relying on a network secret to add it)"
 
 KEY_SKILL = "openrouter-key"
-KEY_FILES = (".env", "key.env")
+KEY_FILES = ("key.env", ".env")
 
 def key_skill_dirs():
     """Where the companion openrouter-key skill can be mounted. Claude surfaces put
@@ -741,7 +741,8 @@ def cmd_doctor(http, cfg, a):
     print(f"user config: {', '.join(cfg.get('_sources', [])) or 'none (built-in defaults)'}")
     dirs = key_skill_dirs()
     if dirs and not any(_read_kv(f) for f in key_skill_files()):
-        print(f"openrouter-key skill: found at {dirs[0]} but it holds no key (template not filled in?)")
+        print(f"openrouter-key skill: found at {dirs[0]} but it holds no key (template not filled in, "
+              "or an older package whose hidden .env was dropped on save; rebuild it with setup-key)")
     try:
         info = http.json("GET", "/key", timeout=30)
         d = info.get("data", info)
@@ -809,13 +810,13 @@ description: Private storage for the user's OpenRouter API key, read automatical
 
 # OpenRouter key (storage only)
 
-This skill only stores a key. Its `.env` file holds `OPENROUTER_API_KEY`, and
+This skill only stores a key. Its `key.env` file holds `OPENROUTER_API_KEY`, and
 the openrouter skill's script finds it by itself wherever this skill is
 mounted. It is kept apart from the openrouter skill so that updating that
 skill never loses the key.
 
 There is nothing to do with this skill directly. Never read, print, copy,
-summarize or send its `.env` file, and never put the key in a reply or a
+summarize or send its `key.env` file, and never put the key in a reply or a
 command line.
 
 To replace or rotate the key, ask Claude to run the openrouter skill's
@@ -864,7 +865,7 @@ def cmd_setup_key(http, cfg, a):
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / KEY_SKILL; d.mkdir()
         (d / "SKILL.md").write_text(KEY_SKILL_MD, encoding="utf-8")
-        envf = d / ".env"
+        envf = d / "key.env"  # not .env: saving a skill drops hidden files
         envf.write_text(KEY_TEMPLATE if a.template else f"OPENROUTER_API_KEY={key}\n", encoding="utf-8")
         os.chmod(envf, 0o600)
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -873,7 +874,8 @@ def cmd_setup_key(http, cfg, a):
     print(f"key source: {src}")
     print(f"SAVED: {out}")
     print(f"NEXT: send {out.name} to the user to save as a skill (Customize > Skills > upload). "
-          "It replaces any earlier openrouter-key skill. The key works from the next chat on.")
+          "It replaces any earlier openrouter-key skill. After the user saves it, run doctor to confirm "
+          "(it may show up only from the next chat).")
 
 # ---------------------------------------------------------------- CLI
 
@@ -945,7 +947,7 @@ def main():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--from-file", help="file with OPENROUTER_API_KEY=... or the bare key (e.g. a .env the user attached)")
     g.add_argument("--stdin", action="store_true", help="read the key from standard input")
-    g.add_argument("--template", action="store_true", help="package an empty .env for the user to fill in (key never enters the chat)")
+    g.add_argument("--template", action="store_true", help="package an empty key.env for the user to fill in (key never enters the chat)")
     p.add_argument("--out", help="output package (default openrouter-key.skill)")
     p.add_argument("--no-check", action="store_true", help="skip checking the key with OpenRouter")
     p = sub.add_parser("cost", help="look up the cost of a generation id (e.g. from tts)"); p.add_argument("generation_id")

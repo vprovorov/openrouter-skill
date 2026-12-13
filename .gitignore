@@ -1,4 +1,5 @@
 .env
+key.env
 openrouter_key.txt
 .openrouter_key
 openrouter.config.json

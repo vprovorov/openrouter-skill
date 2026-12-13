@@ -27,9 +27,10 @@ Add an OpenRouter key the way that fits where you use Claude:
   `Authorization`, prefix `Bearer`) on the cloud environment, so Claude never
   sees the key.
 - **Regular claude.ai chats:** ask Claude to "set up my OpenRouter key". The
-  skill saves the key as a separate `openrouter-key` skill for you to save,
-  so updates of this plugin never lose it. Allow `openrouter.ai` under
-  Settings > Capabilities.
+  skill saves the key as a separate `openrouter-key` skill (one `key.env`
+  file) for you to save, so updates of this plugin never lose it. Allow
+  `openrouter.ai` under Settings > Capabilities. Cloud sessions pick up the
+  saved skill too.
 - **Locally:** the `OPENROUTER_API_KEY` environment variable or a `.env` file
   with `OPENROUTER_API_KEY=...` in the working folder.
 

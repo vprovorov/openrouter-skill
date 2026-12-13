@@ -73,7 +73,7 @@ and add credits. Where the key goes depends on where you use Claude:
 | Where you use the skill | Put the key in | Why |
 |---|---|---|
 | Claude Code: CLI cloud sessions, claude.ai/code, desktop and mobile cloud tasks, scheduled tasks | a **network secret** on the cloud environment | Claude never sees the key, and every session in that environment gets it |
-| Regular claude.ai chats (web, desktop, mobile) | the **`openrouter-key` skill** that this skill makes for you | chats have no secret store; the key lives in its own tiny skill, so updating this skill never loses it |
+| Regular claude.ai chats (web, desktop, mobile) | the **`openrouter-key` skill** that this skill makes for you | chats have no secret store; the key lives in its own tiny skill, so updating this skill never loses it. Cloud sessions pick it up too, so it also works there without a network secret |
 | Claude Code on your own machine, other agents | `OPENROUTER_API_KEY` or a `.env` file | standard local setup |
 
 ### Claude Code: network secret
@@ -108,25 +108,42 @@ project's environment), will not get it: `doctor` then reports HTTP 401.
 
 Chats have no secret store, and a key placed inside this skill would vanish
 on the next update. So the skill keeps the key in a separate skill,
-`openrouter-key`, that holds only a `.env` file and is never updated from
+`openrouter-key`, that holds only a `key.env` file and is never updated from
 GitHub. The script finds it automatically wherever Claude mounts it.
 
-1. In a chat, ask Claude: "set up my OpenRouter key".
+1. In a chat, ask Claude: "set up my OpenRouter key" (or "run setup-key").
 2. Choose how to hand over the key:
    - **Claude saves it:** attach a `.env` or text file with the key, or paste
      it. Claude checks it with OpenRouter and builds `openrouter-key.skill`.
      A pasted key stays in that chat's history, so consider a separate key
      with a credit limit for chats.
    - **Key never enters the chat:** Claude builds the package with an empty
-     template. Unzip it, put your key after `OPENROUTER_API_KEY=` in
-     `openrouter-key/.env`, and zip the `openrouter-key` folder again.
+     template. Unzip it (a `.skill` file is a zip; rename it to `.zip` if your
+     system asks), put your key after `OPENROUTER_API_KEY=` in
+     `openrouter-key/key.env`, and zip the `openrouter-key` folder again.
 3. Save `openrouter-key.skill` from the file card, or upload it under
-   **Customize > Skills**. From the next chat on, `doctor` shows
-   `key source: openrouter-key skill`.
-4. Allow the chat to reach `openrouter.ai`: **Settings > Capabilities** on
+   **Customize > Skills**.
+4. Tell Claude you saved it and ask it to run the doctor. A working setup
+   looks like this:
+
+   ```
+   key source: openrouter-key skill (/mnt/skills/user/openrouter-key/key.env)
+   credits: 9.87 USD left
+   ```
+
+   The saved skill often appears in the same session within a minute; if
+   not, it works from the next chat.
+5. Allow the chat to reach `openrouter.ai`: **Settings > Capabilities** on
    personal plans, **Admin settings > Capabilities** on Team and Enterprise.
    "Package managers only" does not include it; add `openrouter.ai` to the
    allowed domains or allow all domains.
+
+The key file is `key.env`, not `.env`, on purpose: saving a skill drops
+hidden files (names that start with a dot), so a package with only `.env`
+is saved without its key. If `doctor` says
+`openrouter-key skill: found ... but it holds no key`, you saved such a
+package (from version 1.3.0, or a template you did not fill in). Ask Claude
+to run `setup-key` again and save the new package over the old one.
 
 To change the key, repeat the steps; the new package replaces the old one.
 To remove it, delete the `openrouter-key` skill. Any skill and Claude in any

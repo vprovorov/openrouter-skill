@@ -37,9 +37,11 @@ Do not ask for the key in the chat here. `OPENROUTER_API_KEY` or `--key-file`
 also work locally.
 
 **Regular claude.ai chats** (no secret store): the skill saves the key itself
-as a separate tiny skill, `openrouter-key`, that holds only a `.env` file.
+as a separate tiny skill, `openrouter-key`, that holds only a `key.env` file.
 It lives apart from this skill, so updating or reinstalling this skill never
-loses the key. See "Set up the key for chats" below.
+loses the key. See "Set up the key for chats" below. A saved `openrouter-key`
+skill is also picked up in Claude Code cloud sessions, so it is a working
+fallback there when no network secret is set.
 
 Never print, echo or log the key, and never put it on a command line.
 
@@ -54,8 +56,9 @@ change their OpenRouter key there.
      chat's history, and suggest a separate OpenRouter key with a credit
      limit for chats.
    - **Key never enters the chat**: you build a package with an empty
-     template; the user unzips it, fills in `.env` on their computer, zips
-     the `openrouter-key` folder again and uploads it.
+     template; the user unzips it (rename `.skill` to `.zip` if needed),
+     fills in `key.env` on their computer, zips the `openrouter-key` folder
+     again and uploads it.
 2. Build the package in the outputs folder:
    - attached file: `setup-key --from-file PATH`
    - pasted key: write it to a temporary file with the file tool (not echo or
@@ -66,17 +69,26 @@ change their OpenRouter key there.
    openrouter.ai).
 3. Send `openrouter-key.skill` to the user with your file-sending tool. Tell
    them they can save it from the file card or upload it under Customize >
-   Skills; it replaces an earlier `openrouter-key`, and the key works from the
-   next chat on. To rotate the key, repeat these steps.
-4. The chat also needs network access to `openrouter.ai`: Settings >
+   Skills; it replaces an earlier `openrouter-key`. To rotate the key, repeat
+   these steps.
+4. When the user says they saved it, run `doctor`. Success is
+   `key source: openrouter-key skill (.../openrouter-key/key.env)` plus a
+   credits line. The saved skill often shows up in the same session within a
+   minute; if `doctor` does not find it yet, it works from the next chat.
+   If `doctor` says the skill was found "but it holds no key", the package
+   lost its key file on save (packages from 1.3.0 used a hidden `.env`, which
+   saving drops): run `setup-key` again and have the user save the new
+   package over the old one.
+5. The chat also needs network access to `openrouter.ai`: Settings >
    Capabilities on personal plans (Admin settings > Capabilities on Team and
    Enterprise). "Package managers only" does not include it; add
    `openrouter.ai` to the allowed domains or allow all domains.
 
-The script finds the key skill by itself (`/mnt/skills/*/openrouter-key/.env`,
-`~/.claude/skills/openrouter-key/.env`, or next to this skill). Lookup order:
-`--key-file`, `OPENROUTER_API_KEY`, `.env` in the working folder, the
-`openrouter-key` skill, then the network secret.
+The script finds the key skill by itself (`/mnt/skills/*/openrouter-key/`,
+`~/.claude/skills/openrouter-key/`, or next to this skill) and reads
+`key.env`, then `.env`. Lookup order: `--key-file`, `OPENROUTER_API_KEY`,
+`.env` in the working folder, the `openrouter-key` skill, then the network
+secret.
 
 ## Prompt guides: read before writing a prompt
 
