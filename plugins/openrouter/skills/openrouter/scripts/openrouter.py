@@ -27,7 +27,7 @@ Run `openrouter.py --help` or `openrouter.py <command> --help`.
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -318,7 +318,16 @@ def cmd_image(http, cfg, a):
         body["output_format"] = "png"
     if a.n: body["n"] = a.n
     if a.seed is not None: body["seed"] = a.seed
-    if a.ref: body["input_references"] = [{"type": "image_url", "image_url": {"url": to_data_url(r)}} for r in a.ref]
+    if a.ref:
+        lim = sp.get("input_references") or {}
+        if lim.get("max") is not None and len(a.ref) > lim["max"]:
+            die(f"{model} accepts at most {lim['max']} reference images; got {len(a.ref)}")
+        if lim.get("max") == 0 or (sp and "input_references" not in sp):
+            note(f"NOTE: {model} does not list reference-image support; the references may be ignored or rejected.")
+        body["input_references"] = [{"type": "image_url", "image_url": {"url": to_data_url(r)}} for r in a.ref]
+    elif (sp.get("input_references") or {}).get("min", 0) >= 1:
+        die(f"{model} is an edit model and needs at least one --ref image")
+    if a.markup: body["markup"] = {"type": "image_url", "image_url": {"url": to_data_url(a.markup)}}
     body = merge_extra(body, a.extra)
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Generating image with {model} ...")
@@ -407,6 +416,34 @@ def _wait_video(http, job, a):
         print(f"SAVED: {p} ({len(raw)} bytes)")
     _print_usage(job)
 
+LANGUAGE_OPTION = {  # provider slug -> provider.options field that sets the spoken language
+    "elevenlabs": "language_code", "xai": "language", "speechify": "language",
+    "heygen": "language", "assemblyai": "language",
+}
+
+def _native_multispeaker(model):
+    m = model.lower()
+    return (m.startswith("google/") and "tts" in m) or (m.startswith("fish-audio/") and "s1" not in m) or \
+           (m.startswith("speechify/") and "dialogue" in m)
+
+def _default_voice(t, model, sp):
+    voice = None
+    for prefix, v in (t.get("voices") or {}).items():
+        if model.startswith(prefix): voice = v; break
+    vals = (sp.get("voice") or {}).get("values")
+    if voice and vals and voice not in vals: voice = None
+    if not voice and vals: voice = vals[0]
+    return voice
+
+def _speak(http, body):
+    """One /audio/speech call -> (audio bytes, response JSON or None)."""
+    raw = http.request("POST", "/audio/speech", body, timeout=900)
+    if raw[:1] != b"{": return raw, None
+    res = json.loads(raw)
+    if res.get("tracks"): return b"", res
+    audio = base64.b64decode(res["audio"]) if res.get("audio") else http.request("GET", res["url"], auth=False)
+    return audio, res
+
 def cmd_tts(http, cfg, a):
     t = cfg["tasks"].get("tts", {})
     model = resolve_model(http, cfg, "tts", a.model, a.refresh)
@@ -414,46 +451,74 @@ def cmd_tts(http, cfg, a):
     outs = rec.get("output_modalities") or [{}]
     sp = (outs[0] or {}).get("supported_parameters", {}) or {}
     text = Path(a.text_file).read_text(encoding="utf-8") if a.text_file else a.text
-    if a.script:
-        turns = json.loads(Path(a.script).read_text(encoding="utf-8"))
-        body = {"model": model, "input": turns}
-    else:
-        if not text: die("give the text to speak, or --text-file / --script")
-        body = {"model": model, "input": text}
-    voice = a.voice
-    if not voice and not a.script:
-        for prefix, v in (t.get("voices") or {}).items():
-            if model.startswith(prefix): voice = v; break
-        vals = (sp.get("voice") or {}).get("values")
-        if voice and vals and voice not in vals: voice = None
-        if not voice and vals: voice = vals[0]
-    if voice: body["voice"] = voice
+    turns = json.loads(Path(a.script).read_text(encoding="utf-8")) if a.script else None
+    if not turns and not text: die("give the text to speak, or --text-file / --script")
+    voice = a.voice or _default_voice(t, model, sp)
     fmts = (sp.get("response_format") or {}).get("values") or []
     fmt = pick(a.format or t.get("response_format", "mp3"), fmts, "response_format", model)
     if not fmt: fmt = next((f for f in ("mp3", "wav", "pcm") if f in fmts), fmts[0] if fmts else "mp3")
-    body["response_format"] = fmt
-    if a.instructions: body["instructions"] = a.instructions
-    if a.speed: body["speed"] = a.speed
-    if a.ref: body["input_references"] = [_audio_ref(r) for r in a.ref]
-    body = merge_extra(body, a.extra)
-    if a.dry_run: return print(json.dumps(_redact(body), indent=2))
+
+    base = {"model": model, "response_format": fmt}
+    if a.instructions:
+        if sp and "instructions" not in sp:
+            note(f"NOTE: {model} has no instructions parameter; put delivery cues in the text instead "
+                 f"(ElevenLabs: inline audio tags such as [whispers] or [excited]). Dropping --instructions.")
+        else: base["instructions"] = a.instructions
+    if a.speed and a.speed != 1:
+        if sp and "speed" not in sp: note(f"NOTE: {model} has no speed control; dropping --speed.")
+        else: base["speed"] = a.speed
+    if a.language:
+        slug = model.split("/", 1)[0]
+        field = LANGUAGE_OPTION.get(slug)
+        if field: base["provider"] = {"options": {slug: {field: a.language}}}
+        else: note(f"NOTE: {model} picks the language from the text or the voice; --language ignored.")
+    if a.timestamps: base["timestamp_granularities"] = ["word"]
+    if a.ref: base["input_references"] = [_audio_ref(r) for r in a.ref]
+
+    # Build the list of requests: one normally, one per turn when the model has no native multi-speaker input.
+    if turns and not _native_multispeaker(model):
+        note(f"NOTE: {model} has no native multi-speaker input; synthesizing {len(turns)} turns one by one and joining them.")
+        bodies = []
+        for tr in turns:
+            b = dict(base, input=tr["text"], voice=tr.get("voice") or voice)
+            if tr.get("instructions") and "instructions" in sp: b["instructions"] = tr["instructions"]
+            bodies.append(merge_extra(b, a.extra))
+    else:
+        b = dict(base, input=turns or text)
+        if voice and not turns: b["voice"] = voice
+        elif voice and turns: b["voice"] = voice  # default for turns without their own voice
+        bodies = [merge_extra(b, a.extra)]
+    if a.dry_run:
+        for b in bodies: print(json.dumps(_redact(b), indent=2, ensure_ascii=False))
+        return
+
     note(f"Synthesizing speech with {model}{' voice=' + voice if voice else ''} ...")
-    raw = http.request("POST", "/audio/speech", body, timeout=900)
-    if raw[:1] == b"{":
-        res = json.loads(raw)
-        if res.get("tracks"):
+    chunks, words, gids = [], [], []
+    for b in bodies:
+        audio, res = _speak(http, b)
+        if res and res.get("tracks"):
             for i, tr in enumerate(res["tracks"]):
-                b = base64.b64decode(tr["audio"]) if tr.get("audio") else http.request("GET", tr["url"], auth=False)
-                p = out_path(a.out, f"track_{tr.get('type', i)}", sniff_ext(b, ".mp3"), i, len(res["tracks"])); p.write_bytes(b)
+                tb = base64.b64decode(tr["audio"]) if tr.get("audio") else http.request("GET", tr["url"], auth=False)
+                p = out_path(a.out, f"track_{tr.get('type', i)}", sniff_ext(tb, ".mp3"), i, len(res["tracks"])); p.write_bytes(tb)
                 print(f"SAVED: {p} ({tr.get('type')})")
             print(f"MODEL_USED: {model}")
             return _print_usage(res) if (res.get("usage") or {}).get("cost") is not None else _print_generation(http, a)
-        raw = base64.b64decode(res["audio"]) if res.get("audio") else http.request("GET", res["url"], auth=False)
-    if fmt == "pcm" and raw[:4] != b"RIFF": raw = wav_wrap(raw)
+        chunks.append(audio)
+        if res and res.get("words"): words.append(res["words"])
+        if http.last_headers and http.last_headers.get("X-Generation-Id"): gids.append(http.last_headers.get("X-Generation-Id"))
+    if fmt == "pcm": raw = wav_wrap(b"".join(c[44:] if c[:4] == b"RIFF" else c for c in chunks))
+    else: raw = b"".join(chunks)  # MP3 frames can be joined directly
     p = out_path(a.out, "speech", sniff_ext(raw, "." + fmt)); p.write_bytes(raw)
     print(f"SAVED: {p} ({len(raw)} bytes)")
+    if words:
+        wp = p.with_suffix(".words.json"); wp.write_text(json.dumps(words if len(words) > 1 else words[0], ensure_ascii=False, indent=1))
+        print(f"SAVED: {wp} (word timings)")
     print(f"MODEL_USED: {model}")
-    _print_generation(http, a)
+    if len(gids) <= 1: return _print_generation(http, a)
+    for gid in gids:  # one generation per dialogue turn
+        print(f"GENERATION_ID: {gid}")
+        if getattr(a, "wait_cost", False): _lookup_cost(http, gid, 90)
+    if not getattr(a, "wait_cost", False): note("Costs appear after ~20 s: openrouter.py cost <id> for each id above")
 
 def _audio_ref(r):
     if r.startswith(("http://", "https://")): return {"type": "input_audio", "input_audio": {"url": r}}
@@ -713,7 +778,8 @@ def main():
     p.add_argument("--aspect"); p.add_argument("--resolution", help="512 | 1K | 2K | 4K | 8K ... (model-dependent)")
     p.add_argument("--format", help="png | jpeg | webp | svg | gif"); p.add_argument("--quality")
     p.add_argument("--background", choices=["auto", "transparent", "opaque"]); p.add_argument("--transparent", action="store_true")
-    p.add_argument("--ref", action="append", help="reference image path or URL (repeatable); use for edits")
+    p.add_argument("--ref", action="append", help="reference image path or URL (repeatable, Nano Banana 3 takes up to 14); use for edits")
+    p.add_argument("--markup", help="transparent PNG overlay marking where an edit applies (models with markup-guided editing)")
     p.add_argument("--n", type=int); p.add_argument("--seed", type=int); common(p)
 
     p = sub.add_parser("video", help="generate a video (async job; waits and downloads)"); p.add_argument("prompt", nargs="?")
@@ -730,6 +796,8 @@ def main():
     p = sub.add_parser("tts", help="text to speech"); p.add_argument("text", nargs="?")
     p.add_argument("--text-file"); p.add_argument("--script", help="JSON list of turns [{text, voice, instructions}] for multi-speaker models")
     p.add_argument("--voice"); p.add_argument("--format", help="mp3 | wav | pcm"); p.add_argument("--instructions"); p.add_argument("--speed", type=float)
+    p.add_argument("--language", help="ISO 639-1 code (ElevenLabs language_code etc.); otherwise detected from the text")
+    p.add_argument("--timestamps", action="store_true", help="also save word timings next to the audio")
     p.add_argument("--ref", action="append", help="reference audio for voice cloning (path or URL)")
     p.add_argument("--wait-cost", action="store_true", help="wait (up to 90 s) for OpenRouter to post the cost"); common(p)
 

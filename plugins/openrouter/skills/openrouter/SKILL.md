@@ -35,6 +35,18 @@ and whether OpenRouter accepts it. If auth fails, tell the user the options
 
 Never print, echo or log the key.
 
+## Prompt guides: read before writing a prompt
+
+Each guide lists what the default model accepts on OpenRouter, how to
+structure the prompt, and worked examples. Read the matching one first:
+
+| Task | Guide |
+|---|---|
+| image, image edit, reference images, transparency | `references/images.md` |
+| tts (ElevenLabs audio tags, voices, pauses, pronunciation), transcribe | `references/speech.md` |
+| video, image-to-video, edit, extend | `references/video.md` |
+| music, lyrics | `references/music.md` |
+
 ## Commands
 
 | Task | Command |
@@ -44,8 +56,8 @@ Never print, echo or log the key.
 | Video | `video "PROMPT" [--duration 8] [--resolution 1080p] [--aspect 9:16] [--no-audio] [--first-frame IMG] [--last-frame IMG] [--ref IMG\|VIDEO\|AUDIO ...]` |
 | Video edit/extend | `video "PROMPT" --previous-job JOB_ID --task extend` |
 | Resume a video | `video-status JOB_ID --out clip.mp4` |
-| Speech | `tts "TEXT" [--voice NAME] [--instructions "calm, slow"] [--format mp3] [--ref voice_sample.mp3] [--wait-cost]` |
-| Dialogue | `tts --script turns.json` with `[{"text":..,"voice":..}, ...]` (multi-speaker models) |
+| Speech | `tts "[warm] TEXT with inline audio tags" [--voice liam] [--language ru] [--timestamps] [--format mp3] [--wait-cost]` |
+| Dialogue | `tts --script turns.json` with `[{"text":..,"voice":..}, ...]` (native on Gemini TTS; turn by turn elsewhere) |
 | Transcribe | `transcribe FILE_OR_URL [--language ru] [--diarize] [--timestamps] [--out t.txt]` |
 | Music | `music "PROMPT: genre, mood, instruments, lyrics if any" [--duration 15]` |
 | Ask a model | `chat "QUESTION" [--file photo.jpg --file doc.pdf --file clip.mp3] [--model ...]` |
@@ -92,13 +104,17 @@ Or set one env var per task: `OPENROUTER_IMAGE_MODEL=flux`,
 In ephemeral cloud sessions, env vars on the environment are the durable place.
 To stop auto-updates for a task, set `"model"` (exact id) instead of `"family"`.
 
-## Writing good prompts
+## Writing good prompts (short version; the guides above have the detail)
 
 - Image: one self-contained visual description (subject, composition, setting,
-  light, style, palette, exact text in quotes, hex colors, font names).
-- Video: shot type, subject and action, camera movement, lighting, sound.
-- Music: genre, tempo, mood, instruments, structure, lyrics or "instrumental".
-- TTS: put delivery directions in `--instructions`, not in the text.
+  light, style, palette, exact text in quotes, hex colors, font names). Say
+  what each `--ref` image is for.
+- Video: shot type, subject and action, camera movement, lighting, sound,
+  dialogue as `Speaker: "line"`.
+- Music: genre, tempo, mood, instruments, structure, lyrics or "Instrumental only".
+- TTS: ElevenLabs takes delivery cues as English audio tags inside the text
+  (`[whispers]`, `[excited]`, `[pause]`); Gemini TTS takes them in
+  `--instructions` and reads the text verbatim.
 
 ## Output and costs
 

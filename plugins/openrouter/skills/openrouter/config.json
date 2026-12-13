@@ -30,7 +30,7 @@
   "tasks": {
     "image":      {"family": "nano-banana", "resolution": "1K", "aspect_ratio": "1:1", "output_format": "png"},
     "video":      {"family": "gemini-omni", "resolution": "1080p", "aspect_ratio": "16:9", "duration": 8, "generate_audio": true},
-    "tts":        {"family": "eleven", "response_format": "mp3", "voices": {"elevenlabs/": "george", "google/": "Kore"}},
+    "tts":        {"family": "eleven", "response_format": "mp3", "voices": {"elevenlabs/": "liam", "google/": "Kore"}},
     "transcribe": {"family": "scribe", "response_format": "json"},
     "music":      {"family": "lyria"},
     "chat":       {"model": "openrouter/auto"},

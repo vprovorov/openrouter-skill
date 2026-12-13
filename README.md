@@ -25,13 +25,19 @@ Anthropic.
 |---|---|---|
 | Images: create, edit, transparent PNG, SVG | `nano-banana` (Google) | `gpt-image`, `gpt-image-fast`, `flux`, `seedream`, `recraft-vector` |
 | Video: text, first/last frame, references, edit, extend | `gemini-omni` (Google) | `veo`, `veo-fast`, `veo-lite`, `seedance`, `flux-video` |
-| Speech: voices, directions, multi-speaker, voice cloning | `eleven` (ElevenLabs) | `gemini-tts` |
+| Speech: voices, inline audio tags, dialogue, voice cloning | `eleven` (ElevenLabs, voice `liam`) | `gemini-tts` |
 | Transcription: languages, diarization, timestamps | `scribe` (ElevenLabs) | `gemini-transcribe`, `gpt-transcribe` |
 | Music | `lyria` (Google) | `lyria-clip` |
 | Chat with attachments | `openrouter/auto` | any of 400+ models |
 | Embeddings, rerank, image jobs, anything else | | `raw` command |
 
 Run `resolve` to see which exact model each family points to today.
+
+The skill ships prompt guides that Claude reads before writing a prompt:
+`references/images.md` (Nano Banana 3 parameters, up to 14 reference images,
+editing, transparency), `references/speech.md` (ElevenLabs v4 audio tags,
+pauses, pronunciation, transcription), `references/video.md` and
+`references/music.md`.
 
 ## Install
 
