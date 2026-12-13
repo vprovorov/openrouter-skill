@@ -31,7 +31,7 @@ Run `openrouter.py --help` or `openrouter.py <command> --help`.
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent

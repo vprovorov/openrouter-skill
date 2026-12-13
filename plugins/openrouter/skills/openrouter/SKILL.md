@@ -1,15 +1,17 @@
 ---
 name: openrouter
 description: >-
-  Generate media and call any model through OpenRouter: images (create, edit,
-  transparent PNG, SVG), video (text-to-video, image-to-video, edit, extend),
-  speech (TTS, voice cloning, multi-speaker), transcription (STT, diarization),
-  music, chat with image/PDF/audio/video attachments, embeddings, or any other
-  OpenRouter endpoint. Use whenever the user asks to generate, draw, render,
-  animate, voice, narrate, transcribe, compose or score something, or names an
+  Generate media Claude cannot make itself, through OpenRouter: images (create,
+  edit, transparent PNG, SVG), video (text-to-video, image-to-video, edit,
+  extend), speech (TTS, voice cloning, multi-speaker), transcription of audio
+  and video (STT, diarization), music, embeddings, or any other OpenRouter
+  endpoint. Use whenever the user asks to generate, draw, render, animate,
+  voice, narrate, transcribe, compose or score something, or names an
   OpenRouter model (Nano Banana, GPT Image, FLUX, Seedream, Recraft, Veo,
-  Gemini Omni, Seedance, ElevenLabs, Scribe, Lyria and others). Picks the
-  newest model in each preferred family automatically.
+  Gemini Omni, Seedance, ElevenLabs, Scribe, Lyria and others). Not for
+  reading PDFs, images or documents, or for writing, summarizing or
+  translating text: Claude does those itself. Picks the newest model in each
+  preferred family automatically.
 ---
 
 # OpenRouter
@@ -17,6 +19,42 @@ description: >-
 One script, `scripts/openrouter.py` (Python 3.9+, standard library only),
 covers every OpenRouter generation API. Run it from the folder where outputs
 should land; pass `--out` for a specific file name.
+
+## Claude first, OpenRouter for what Claude cannot do
+
+This skill extends Claude; it does not replace it. Before any call, check
+whether Claude can do the step with its own abilities and the tools and skills
+already in the session. OpenRouter costs the user money and sends their files
+to a third party, so use it only for what Claude cannot do itself.
+
+**Claude always does text work itself.** Writing, rewriting, editing,
+summarizing, translating, explaining, answering, reasoning, coding, analysis
+and data work are Claude's job, never a call to another model. That includes
+the text that goes into a generation: Claude writes the image or video
+prompt, the narration script, the lyrics and the dialogue, then passes them
+to the media model.
+
+**Claude reads inputs itself first.** PDFs, images, screenshots, charts,
+scans, Word, Excel and PowerPoint files, CSV and other documents: read them
+with Claude's own vision and the session's file skills (for example the
+`pdf`, `docx`, `xlsx` and `pptx` skills or file-reading tools). Do not send
+them to OpenRouter just to have them read.
+
+**Use OpenRouter when:**
+- the output is media Claude cannot produce: an image (beyond diagrams and
+  charts Claude can draw as SVG or code), video, speech, music;
+- the input is something Claude cannot perceive here: audio, or the motion
+  and sound of a video (transcription, "what is said in this recording",
+  "what happens in this clip"). Frames Claude can extract and look at itself
+  come first when the question is about what is visible;
+- Claude's own reading clearly failed and the user wants another try (for
+  example a scan too poor to read); say so before calling;
+- the user explicitly asks for a specific OpenRouter model or for another
+  model's opinion ("ask GPT about this", "compare with Gemini"). Then use
+  `chat` with that model, and still write the final answer yourself.
+
+When in doubt, do it with Claude and mention that OpenRouter is available if
+the user wants a specific model.
 
 ## Before the first call
 
@@ -115,7 +153,7 @@ structure the prompt, and worked examples. Read the matching one first:
 | Dialogue | `tts --script turns.json` with `[{"text":..,"voice":..}, ...]` (native on Gemini TTS; turn by turn elsewhere) |
 | Transcribe | `transcribe FILE_OR_URL [--language ru] [--diarize] [--timestamps] [--out t.txt]` |
 | Music | `music "PROMPT: genre, mood, instruments, lyrics if any" [--duration 15]` |
-| Ask a model | `chat "QUESTION" [--file photo.jpg --file doc.pdf --file clip.mp3] [--model ...]` |
+| Ask another model (only per "Claude first" above) | `chat "QUESTION" [--file clip.mp3 --file clip.mp4] [--model ...]` |
 | Embeddings | `embed --text "..." [--text-file lines.txt]` |
 | Anything else | `raw POST /images/jobs --json body.json` (any endpoint) |
 | Discover | `models [image\|video\|tts\|stt\|chat\|embed] [--search NAME]`, `resolve` |
