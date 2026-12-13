@@ -24,10 +24,10 @@ or ./openrouter.config.json. It only needs the keys you want to change.
 
 Run `openrouter.py --help` or `openrouter.py <command> --help`.
 """
-import argparse, base64, json, mimetypes, os, re, struct, sys, time, urllib.error, urllib.request
+import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -118,6 +118,7 @@ def find_key(key_file=None):
 class Http:
     def __init__(self, key):
         self.key = key
+        self.last_headers = {}
 
     def headers(self, extra=None, auth=True):
         h = dict(APP_HEADERS)
@@ -147,6 +148,7 @@ class Http:
             die(f"HTTP {e.code} from {url}\n{text}{hint}")
         except urllib.error.URLError as e:
             die(f"cannot reach {url}: {e.reason}")
+        self.last_headers = resp.headers
         return resp if stream else resp.read()
 
     def json(self, method, url, body=None, **kw):
@@ -444,12 +446,14 @@ def cmd_tts(http, cfg, a):
                 b = base64.b64decode(tr["audio"]) if tr.get("audio") else http.request("GET", tr["url"], auth=False)
                 p = out_path(a.out, f"track_{tr.get('type', i)}", sniff_ext(b, ".mp3"), i, len(res["tracks"])); p.write_bytes(b)
                 print(f"SAVED: {p} ({tr.get('type')})")
-            return print(f"MODEL_USED: {model}")
+            print(f"MODEL_USED: {model}")
+            return _print_usage(res) if (res.get("usage") or {}).get("cost") is not None else _print_generation(http, a)
         raw = base64.b64decode(res["audio"]) if res.get("audio") else http.request("GET", res["url"], auth=False)
     if fmt == "pcm" and raw[:4] != b"RIFF": raw = wav_wrap(raw)
     p = out_path(a.out, "speech", sniff_ext(raw, "." + fmt)); p.write_bytes(raw)
     print(f"SAVED: {p} ({len(raw)} bytes)")
     print(f"MODEL_USED: {model}")
+    _print_generation(http, a)
 
 def _audio_ref(r):
     if r.startswith(("http://", "https://")): return {"type": "input_audio", "input_audio": {"url": r}}
@@ -484,6 +488,7 @@ def cmd_transcribe(http, cfg, a):
         print(f"SAVED: {p}")
     print(res.get("text", ""))
     print(f"MODEL_USED: {model}", file=sys.stderr)
+    _print_usage(res, file=sys.stderr)
 
 def cmd_music(http, cfg, a):
     model = resolve_model(http, cfg, "music", a.model, a.refresh)
@@ -495,7 +500,7 @@ def cmd_music(http, cfg, a):
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Generating music with {model} (can take a minute) ...")
     resp = http.request("POST", "/chat/completions", body, stream=True, timeout=1200)
-    chunks, text = [], []
+    chunks, text, usage = [], [], {}
     for line in resp:
         s = line.decode("utf-8", "ignore").strip()
         if not s.startswith("data: "): continue
@@ -503,6 +508,7 @@ def cmd_music(http, cfg, a):
         try: ev = json.loads(s[6:])
         except ValueError: continue
         if ev.get("error"): die(f"provider error: {ev['error']}")
+        if ev.get("usage"): usage = ev["usage"]
         for ch in ev.get("choices") or []:
             d = ch.get("delta") or ch.get("message") or {}
             au = d.get("audio") or {}
@@ -517,9 +523,27 @@ def cmd_music(http, cfg, a):
     ext = sniff_ext(raw, ".pcm")
     if ext == ".pcm": raw, ext = wav_wrap(raw, rate=a.pcm_rate, channels=a.pcm_channels), ".wav"
     p = out_path(a.out, "music", ext); p.write_bytes(raw)
-    print(f"SAVED: {p} ({len(raw)} bytes)")
-    if text: print("TEXT: " + "".join(text)[:2000])
+    if a.duration: _trim_audio(p, a.duration)
+    print(f"SAVED: {p} ({p.stat().st_size} bytes)")
+    # Lyria streams section markers such as [[A0]] and tags such as <instrumental>; keep real lyrics only
+    words = re.sub(r"\[\[[A-Z]\d+\]\]|<instrumental>", "", "".join(text)).strip()
+    if words: print("TEXT: " + words[:2000])
     print(f"MODEL_USED: {model}")
+    _print_usage({"usage": usage})
+
+def _trim_audio(p, seconds):
+    """Cut a clip to `seconds` with a short fade-out. Music models choose their own length
+    (Lyria clip ~30 s, Lyria pro up to ~3 min), so trimming is the reliable way to get a jingle."""
+    ff = shutil.which("ffmpeg")
+    if not ff: return note(f"NOTE: ffmpeg not found; kept the full clip instead of trimming to {seconds:g}s.")
+    fade = min(1.5, seconds / 5)
+    tmp = p.with_name(p.stem + ".trim" + p.suffix)
+    r = subprocess.run([ff, "-v", "error", "-y", "-i", str(p), "-t", str(seconds),
+                        "-af", f"afade=t=out:st={seconds - fade}:d={fade}", str(tmp)], capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.is_file():
+        return note(f"NOTE: ffmpeg could not trim the clip ({r.stderr.strip()[:200]}); kept the full clip.")
+    tmp.replace(p)
+    note(f"NOTE: trimmed to {seconds:g}s with a {fade:g}s fade-out (the model returned a longer clip).")
 
 def cmd_chat(http, cfg, a):
     model = resolve_model(http, cfg, "chat", a.model, a.refresh)
@@ -552,6 +576,7 @@ def cmd_chat(http, cfg, a):
     if a.out: p = out_path(a.out, "answer", ".md"); p.write_text(out, encoding="utf-8"); print(f"SAVED: {p}")
     print(out)
     print(f"MODEL_USED: {res.get('model') or model}", file=sys.stderr)
+    _print_usage(res, file=sys.stderr)
 
 def cmd_embed(http, cfg, a):
     model = resolve_model(http, cfg, "embed", a.model, a.refresh)
@@ -565,6 +590,7 @@ def cmd_embed(http, cfg, a):
     dims = len(res["data"][0]["embedding"]) if res.get("data") else 0
     print(f"SAVED: {p} ({len(res.get('data', []))} vectors, {dims} dims)")
     print(f"MODEL_USED: {model}")
+    _print_usage(res)
 
 def cmd_raw(http, cfg, a):
     body = None
@@ -615,7 +641,7 @@ def cmd_doctor(http, cfg, a):
         d = info.get("data", info)
         lim = d.get("limit_remaining")
         print("auth: OK" + (f" (label: {d.get('label')})" if d.get("label") else "") +
-              (f", remaining limit: {lim}" if lim is not None else ""))
+              (f", key limit left: {lim:.2f} USD" if isinstance(lim, (int, float)) else ""))
     except SystemExit:
         print("auth: FAILED (see error above)")
         return
@@ -631,9 +657,41 @@ def _redact(body):
     s = re.sub(r'"data": "[A-Za-z0-9+/=]{200,}"', '"data": "<base64...>"', s)
     return json.loads(s)
 
-def _print_usage(res):
+def _print_usage(res, file=None):
     u = res.get("usage") or {}
-    if u.get("cost") is not None: print(f"COST: ${u['cost']}")
+    if u.get("cost") is not None: print(f"COST: {_usd(u['cost'])}", file=file or sys.stdout)
+
+def _usd(v):
+    try: v = float(v)
+    except (TypeError, ValueError): return f"${v}"
+    return f"${v:.6f}".rstrip("0").rstrip(".") if v >= 0.000001 or v == 0 else "<$0.000001"
+
+def _print_generation(http, a):
+    """Binary responses (TTS) carry no usage; OpenRouter posts the cost under the generation id
+    a few seconds later. Print the id and, with --wait-cost, wait for the cost."""
+    gid = http.last_headers.get("X-Generation-Id") if http.last_headers else None
+    if not gid: return
+    print(f"GENERATION_ID: {gid}")
+    if getattr(a, "wait_cost", False): _lookup_cost(http, gid, 90)
+    else: note(f"Cost appears after ~20 s: openrouter.py cost {gid}")
+
+def _lookup_cost(http, gid, max_wait):
+    start = time.time()
+    while True:
+        req = urllib.request.Request(f"{API}/generation?id={gid}", headers=http.headers())
+        try:
+            d = json.loads(urllib.request.urlopen(req, timeout=30).read()).get("data", {})
+            cost = d.get("total_cost", d.get("usage"))
+            if cost is not None: return print(f"COST: {_usd(cost)}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404: return note(f"cost lookup failed: HTTP {e.code}")
+        except (urllib.error.URLError, ValueError) as e:
+            return note(f"cost lookup failed: {e}")
+        if time.time() - start > max_wait: return note(f"cost not posted yet; retry: openrouter.py cost {gid}")
+        time.sleep(5)
+
+def cmd_cost(http, cfg, a):
+    _lookup_cost(http, a.generation_id, a.max_wait)
 
 
 # ---------------------------------------------------------------- CLI
@@ -672,7 +730,8 @@ def main():
     p = sub.add_parser("tts", help="text to speech"); p.add_argument("text", nargs="?")
     p.add_argument("--text-file"); p.add_argument("--script", help="JSON list of turns [{text, voice, instructions}] for multi-speaker models")
     p.add_argument("--voice"); p.add_argument("--format", help="mp3 | wav | pcm"); p.add_argument("--instructions"); p.add_argument("--speed", type=float)
-    p.add_argument("--ref", action="append", help="reference audio for voice cloning (path or URL)"); common(p)
+    p.add_argument("--ref", action="append", help="reference audio for voice cloning (path or URL)")
+    p.add_argument("--wait-cost", action="store_true", help="wait (up to 90 s) for OpenRouter to post the cost"); common(p)
 
     p = sub.add_parser("transcribe", help="speech to text"); p.add_argument("audio", help="audio file path or URL")
     p.add_argument("--language"); p.add_argument("--prompt"); p.add_argument("--diarize", action="store_true")
@@ -680,6 +739,7 @@ def main():
 
     p = sub.add_parser("music", help="generate music (chat-completions audio models such as Lyria)"); p.add_argument("prompt")
     p.add_argument("--audio-format"); p.add_argument("--seed", type=int)
+    p.add_argument("--duration", type=float, help="trim the result to this many seconds with a fade-out (needs ffmpeg)")
     p.add_argument("--pcm-rate", type=int, default=48000); p.add_argument("--pcm-channels", type=int, default=2); common(p)
 
     p = sub.add_parser("chat", help="ask any model, optionally with image/PDF/audio/video attachments"); p.add_argument("prompt")
@@ -697,6 +757,8 @@ def main():
 
     p = sub.add_parser("resolve", help="show which model each task and family resolves to right now"); p.add_argument("--refresh", action="store_true")
     sub.add_parser("doctor", help="check the key, auth and credits")
+    p = sub.add_parser("cost", help="look up the cost of a generation id (e.g. from tts)"); p.add_argument("generation_id")
+    p.add_argument("--max-wait", type=int, default=90)
 
     a = ap.parse_args()
     cfg = load_config()
@@ -704,7 +766,7 @@ def main():
     http = Http(key)
     {"image": cmd_image, "video": cmd_video, "video-status": cmd_video_status, "tts": cmd_tts,
      "transcribe": cmd_transcribe, "music": cmd_music, "chat": cmd_chat, "embed": cmd_embed,
-     "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor}[a.cmd](http, cfg, a)
+     "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor, "cost": cmd_cost}[a.cmd](http, cfg, a)
 
 if __name__ == "__main__":
     main()

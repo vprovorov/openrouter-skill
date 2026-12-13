@@ -24,7 +24,7 @@ Anthropic.
 | Capability | Default family (newest model wins) | Examples of other families |
 |---|---|---|
 | Images: create, edit, transparent PNG, SVG | `nano-banana` (Google) | `gpt-image`, `gpt-image-fast`, `flux`, `seedream`, `recraft-vector` |
-| Video: text, first/last frame, references, edit, extend | `gemini-omni` (Google) | `veo`, `veo-fast`, `seedance`, `flux-video` |
+| Video: text, first/last frame, references, edit, extend | `gemini-omni` (Google) | `veo`, `veo-fast`, `veo-lite`, `seedance`, `flux-video` |
 | Speech: voices, directions, multi-speaker, voice cloning | `eleven` (ElevenLabs) | `gemini-tts` |
 | Transcription: languages, diarization, timestamps | `scribe` (ElevenLabs) | `gemini-transcribe`, `gpt-transcribe` |
 | Music | `lyria` (Google) | `lyria-clip` |

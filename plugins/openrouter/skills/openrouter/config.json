@@ -12,6 +12,7 @@
     "gemini-omni":  {"match": "^google/gemini-omni-[0-9.]+-flash$", "catalog": "video"},
     "veo":          {"match": "^google/veo-[0-9.]+$", "catalog": "video"},
     "veo-fast":     {"match": "^google/veo-[0-9.]+-fast$", "catalog": "video"},
+    "veo-lite":     {"match": "^google/veo-[0-9.]+-lite$", "catalog": "video"},
     "seedance":     {"match": "^bytedance/seedance-[0-9.]+$", "catalog": "video"},
     "flux-video":   {"match": "^black-forest-labs/flux-[0-9]+(-[0-9]+)?-video$", "catalog": "video"},
 

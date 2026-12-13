@@ -44,14 +44,15 @@ Never print, echo or log the key.
 | Video | `video "PROMPT" [--duration 8] [--resolution 1080p] [--aspect 9:16] [--no-audio] [--first-frame IMG] [--last-frame IMG] [--ref IMG\|VIDEO\|AUDIO ...]` |
 | Video edit/extend | `video "PROMPT" --previous-job JOB_ID --task extend` |
 | Resume a video | `video-status JOB_ID --out clip.mp4` |
-| Speech | `tts "TEXT" [--voice NAME] [--instructions "calm, slow"] [--format mp3] [--ref voice_sample.mp3]` |
+| Speech | `tts "TEXT" [--voice NAME] [--instructions "calm, slow"] [--format mp3] [--ref voice_sample.mp3] [--wait-cost]` |
 | Dialogue | `tts --script turns.json` with `[{"text":..,"voice":..}, ...]` (multi-speaker models) |
 | Transcribe | `transcribe FILE_OR_URL [--language ru] [--diarize] [--timestamps] [--out t.txt]` |
-| Music | `music "PROMPT: genre, mood, instruments, length, lyrics if any"` |
+| Music | `music "PROMPT: genre, mood, instruments, lyrics if any" [--duration 15]` |
 | Ask a model | `chat "QUESTION" [--file photo.jpg --file doc.pdf --file clip.mp3] [--model ...]` |
 | Embeddings | `embed --text "..." [--text-file lines.txt]` |
 | Anything else | `raw POST /images/jobs --json body.json` (any endpoint) |
 | Discover | `models [image\|video\|tts\|stt\|chat\|embed] [--search NAME]`, `resolve` |
+| Cost of a generation | `cost GENERATION_ID` (TTS prints its id; the cost is posted ~20 s later) |
 
 Every generation command takes `--model`, `--out`, `--extra '{json}'` (merged
 into the request for provider-specific options), `--dry-run` and `--refresh`.
@@ -102,10 +103,17 @@ To stop auto-updates for a task, set `"model"` (exact id) instead of `"family"`.
 ## Output and costs
 
 Each command prints `SAVED: path`, `MODEL_USED: id` and, when OpenRouter
-reports it, `COST: $x`. Show or send the saved file to the user and name the
+reports it, `COST: $x`. TTS returns raw audio with no cost in it; it prints
+`GENERATION_ID:` instead (pass `--wait-cost` to wait for the cost, or run
+`cost ID` later). Show or send the saved file to the user and name the
 model used. Video jobs can take minutes; if `PENDING:` is printed, resume with
 `video-status`. Video, 4K images and long audio cost noticeably more; confirm
 before generating many of them or long clips.
+
+Music models choose their own length (`lyria-clip` about 30 s, `lyria` 60 s
+or more) and ignore a length in the prompt. For a short jingle use
+`--model lyria-clip --duration 15`: the clip is cut with a fade-out (needs
+ffmpeg). The cheapest video is usually `--model veo-lite` (720p, 4-8 s).
 
 Music via chat-completions audio models is the least standardized path: if a
 music model returns an error, show it and try `--extra '{"audio":{"format":"wav"}}'`
