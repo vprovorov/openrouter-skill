@@ -11,10 +11,14 @@ ask in plain language:
 > "Transcribe meeting.m4a with speaker labels"
 > "Compose a 30 second upbeat synthwave intro"
 
-The skill never pins a model version. It keeps **model families** (Nano
-Banana, GPT Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) and reads
-OpenRouter's live catalog to use the newest model in each family. When a
-provider ships a new version, you get it without updating the skill.
+For media (images, video, speech, transcription, music) the skill does not
+pin a model version. It keeps **model families** (Nano Banana, GPT Image,
+FLUX, Veo, Seedance, ElevenLabs, Lyria and more) and reads OpenRouter's live
+catalog to use the newest model in each family (see
+[How "newest" is decided](#how-newest-is-decided)). When a provider ships a
+new version, you get it on the next run after the six-hour catalog cache
+expires, without updating the skill. `chat` (`openrouter/auto`) and `embed`
+have fixed defaults.
 
 The skill adds to Claude, it does not replace it. Claude still does all the
 text work (writing, summarizing, translating, code, analysis) and reads your
@@ -219,8 +223,8 @@ it lives in (`image`, `video`, `tts`, `stt`, `chat`, `embed`). Among the
 matches, the one with the highest version number in its name wins
 (`nano-banana-3` beats `nano-banana-2.1`), and release date breaks ties.
 Batch and variant ids with a `:` suffix are skipped. Set `"rank": "created"`
-on a family to rank purely by release date. The catalog is cached for six
-hours; `--refresh` reloads it. When a family moves to a new model the skill
+on a family to rank purely by release date; `latest:VENDOR` always ranks by
+release date. The catalog is cached for six hours; `--refresh` reloads it. When a family moves to a new model the skill
 prints `UPDATE: family 'x' now resolves to ...`.
 
 ## Command line
@@ -255,9 +259,11 @@ dropped or moved to the nearest allowed value, with a note.
 You pay OpenRouter for what you generate; the script prints `COST:` when
 OpenRouter reports it. Video and 4K or 8K images are the expensive ones.
 Prompts and files go to OpenRouter and the model provider it routes to;
-see OpenRouter's privacy settings for provider data policies. The script talks
-only to `openrouter.ai` (and the download links OpenRouter returns) and never
-prints your key.
+see OpenRouter's privacy settings for provider data policies. The script never
+prints your key and sends it only to the OpenRouter API (`openrouter.ai` and
+its regional subdomains, checked on the parsed URL). Other downloads (image
+and audio links, signed video URLs, redirects that leave OpenRouter) go out
+without it, and `raw` refuses URLs on other hosts.
 
 ## Repository layout
 
@@ -268,6 +274,8 @@ plugins/openrouter/skills/openrouter/
   SKILL.md                               instructions Claude follows
   config.json                            built-in families and defaults
   scripts/openrouter.py                  the CLI (standard library only)
+tests/test_openrouter.py                 regression tests (standard library, no network)
+.github/workflows/test.yml               runs the tests on every push and pull request
 .github/workflows/release.yml            builds openrouter-plugin.zip and publishes a release
 .github/release-notes/vX.Y.Z.md          notes for each release
 ```
@@ -292,6 +300,9 @@ regex that matches only one model line, and check them with `resolve`.
 
 - Vladimir Provorov
 - Claude Opus (Anthropic)
+
+Thanks to Roman Zelentsov for a thorough review of 1.3.2 that found the key
+scoping, chat audio and `doctor` exit code issues fixed in 1.3.3.
 
 ## License
 

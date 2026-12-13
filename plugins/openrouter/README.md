@@ -4,8 +4,8 @@ One skill that lets Claude generate images, video, speech, music and
 transcripts, chat with any model about images, PDFs, audio or video, and call
 any other OpenRouter endpoint. Model choices are families (Nano Banana, GPT
 Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) that resolve to the
-newest model in OpenRouter's live catalog, so new releases are used without
-updating the plugin.
+newest model in OpenRouter's live catalog (cached six hours), so new releases
+are used without updating the plugin.
 
 ## Install
 

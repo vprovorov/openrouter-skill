@@ -155,7 +155,7 @@ structure the prompt, and worked examples. Read the matching one first:
 | Music | `music "PROMPT: genre, mood, instruments, lyrics if any" [--duration 15]` |
 | Ask another model (only per "Claude first" above) | `chat "QUESTION" [--file clip.mp3 --file clip.mp4] [--model ...]` |
 | Embeddings | `embed --text "..." [--text-file lines.txt]` |
-| Anything else | `raw POST /images/jobs --json body.json` (any endpoint) |
+| Anything else | `raw POST /images/jobs --json body.json` (any OpenRouter endpoint; other hosts are refused) |
 | Discover | `models [image\|video\|tts\|stt\|chat\|embed] [--search NAME]`, `resolve` |
 | Cost of a generation | `cost GENERATION_ID` (TTS prints its id; the cost is posted ~20 s later) |
 | Key for chats | `setup-key --from-file FILE` / `--template` (builds `openrouter-key.skill`) |
@@ -172,8 +172,9 @@ from config.json (`veo`, `flux`, `gemini-tts`), `family:NAME`, or
 
 Each task has a default in `config.json`, usually a *family*: a regex over
 model ids. The script reads OpenRouter's live catalog (cached 6 hours) and
-picks the highest version in the family, so new releases are used as soon as
-OpenRouter lists them. When a family moves to a new model the script prints
+picks the highest version number in the family, with the release date as a
+tie-breaker, so new releases are used once the cache is reloaded. `chat`
+(`openrouter/auto`) and `embed` have fixed defaults. When a family moves to a new model the script prints
 `UPDATE: family ... now resolves to ...`; mention that to the user.
 
 When the user names a model or a provider, pass it with `--model`. When they

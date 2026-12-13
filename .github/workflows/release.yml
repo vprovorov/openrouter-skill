@@ -66,7 +66,9 @@ jobs:
 
       - name: Check the skill
         if: steps.v.outputs.skip != 'true'
-        run: python3 -m py_compile plugins/openrouter/skills/openrouter/scripts/openrouter.py
+        run: |
+          python3 -m py_compile plugins/openrouter/skills/openrouter/scripts/openrouter.py
+          python3 -m unittest discover -s tests -v
 
       - name: Build openrouter-plugin.zip
         if: steps.v.outputs.skip != 'true'

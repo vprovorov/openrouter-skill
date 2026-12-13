@@ -32,8 +32,12 @@ python3 $S image "test" --model flux --dry-run
 
 ```bash
 python3 -m py_compile plugins/openrouter/skills/openrouter/scripts/openrouter.py
+python3 -m unittest discover -s tests -v    # no key, no network, no credits
 python3 $S doctor
 ```
+
+The tests run local HTTP servers in place of OpenRouter. Add one for any bug
+you fix.
 
 If you change what the skill tells Claude, update `SKILL.md` and, where users
 would notice, the README.

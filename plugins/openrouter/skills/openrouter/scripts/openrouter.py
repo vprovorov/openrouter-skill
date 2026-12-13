@@ -4,9 +4,16 @@
 Images, video, speech (TTS), transcription (STT), music, chat with attachments,
 embeddings, and raw calls to any OpenRouter endpoint. Standard library only.
 
-Models are chosen per task from *families*: a family is a regex over model ids,
-and the newest matching model (by release date in OpenRouter's live catalog)
-wins. When a provider ships a new version, the skill uses it automatically.
+Media tasks (image, video, speech, transcription, music) choose their model from
+*families*: a family is a regex over model ids. Among the matches in OpenRouter's
+live catalog, the highest version number in the id wins and the release date
+breaks ties ("rank": "created" on a family, and latest:VENDOR, rank by release
+date alone). The catalog is cached for 6 hours, so a new release is picked up on
+the first run after the cache expires; the skill's own files never change.
+chat (openrouter/auto) and embed have fixed defaults in config.json.
+
+The OpenRouter key is sent only to the OpenRouter API origin and its regional
+subdomains, never to other hosts, and is dropped when a redirect leaves them.
 
 API key lookup (first hit wins):
   1. --key-file PATH
@@ -30,8 +37,9 @@ Run `openrouter.py --help` or `openrouter.py <command> --help`.
 """
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -151,10 +159,43 @@ def key_skill_dirs():
 def key_skill_files():
     return [d / n for d in key_skill_dirs() for n in KEY_FILES if (d / n).is_file()]
 
+DEFAULT_PORT = {"http": 80, "https": 443}
+
+def _origin(url):
+    u = urlsplit(url)
+    scheme = u.scheme.lower()
+    return scheme, (u.hostname or "").lower(), u.port or DEFAULT_PORT.get(scheme)
+
+def is_openrouter_url(url):
+    """True only for the OpenRouter API origin (same scheme, host and port) and its
+    subdomains, such as the regional hosts video jobs return. Compares the parsed
+    URL, so look-alikes (openrouter.ai.evil.com, evil.com/openrouter.ai,
+    openrouter.ai@evil.com) do not pass."""
+    try:
+        scheme, host, port = _origin(url)
+        a_scheme, a_host, a_port = _origin(API)
+    except ValueError:
+        return False
+    if not host or scheme != a_scheme or port != a_port: return False
+    return host == a_host or host.endswith("." + a_host)
+
+class _KeySafeRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib copies every header, Authorization included, onto a redirect, even to
+    another host. Drop the key when a redirect leaves OpenRouter (for example a
+    302 to a signed storage URL)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not is_openrouter_url(new.full_url):
+            for k in [k for k in new.headers if k.lower() == "authorization"]: del new.headers[k]
+        return new
+
+OPENER = urllib.request.build_opener(_KeySafeRedirect)
+
 class Http:
     def __init__(self, key):
         self.key = key
         self.last_headers = {}
+        self.opener = OPENER
 
     def headers(self, extra=None, auth=True):
         h = dict(APP_HEADERS)
@@ -163,7 +204,10 @@ class Http:
         return h
 
     def request(self, method, url, body=None, headers=None, auth=True, timeout=600, stream=False):
-        if not url.startswith("http"): url = API + url
+        if not url.startswith(("http://", "https://")): url = API + url
+        if auth and not is_openrouter_url(url):  # the key only ever goes to OpenRouter
+            if self.key: note(f"NOTE: not sending the OpenRouter key to {urlsplit(url).hostname} (not an OpenRouter host).")
+            auth = False
         data = None
         hdrs = self.headers(headers, auth)
         if body is not None:
@@ -171,7 +215,7 @@ class Http:
             hdrs.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
+            resp = self.opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", "replace")[:2000]
             hint = ""
@@ -558,12 +602,42 @@ def cmd_tts(http, cfg, a):
         if getattr(a, "wait_cost", False): _lookup_cost(http, gid, 90)
     if not getattr(a, "wait_cost", False): note("Costs appear after ~20 s: openrouter.py cost <id> for each id above")
 
+AUDIO_MIME = {"mpeg": "mp3", "mp3": "mp3", "wav": "wav", "x-wav": "wav", "wave": "wav", "flac": "flac",
+              "x-flac": "flac", "ogg": "ogg", "webm": "webm", "aac": "aac", "mp4": "m4a", "x-m4a": "m4a",
+              "opus": "opus", "aiff": "aiff", "x-aiff": "aiff"}
+
+def _audio_format(name, raw=b""):
+    fmt = AUDIO_EXT.get(Path(name.split("?")[0]).suffix.lower())
+    if fmt: return fmt
+    sniffed = sniff_ext(raw, "").lstrip(".")
+    return sniffed if sniffed in AUDIO_EXT.values() else "mp3"
+
+def audio_part(ref, http=None, url_ok=True, dry_run=False):
+    """An input_audio content part for a local file, data: URL or http(s) link.
+    url_ok=True passes links through (speech references accept them); url_ok=False
+    downloads the link without the OpenRouter key and inlines it as base64, because
+    chat models take audio only as inline data."""
+    if ref.startswith("data:"):
+        head, _, b64 = ref.partition(",")
+        sub = head[5:].split(";")[0].split("/")[-1].lower()
+        return {"type": "input_audio", "input_audio": {"data": b64, "format": AUDIO_MIME.get(sub, sub or "mp3")}}
+    if ref.startswith(("http://", "https://")):
+        if url_ok: return {"type": "input_audio", "input_audio": {"url": ref}}
+        if dry_run:
+            return {"type": "input_audio", "input_audio": {"data": f"<downloaded from {ref} when sent>",
+                                                           "format": _audio_format(ref)}}
+        note(f"Downloading {ref} (chat models take audio only as inline data) ...")
+        raw = http.request("GET", ref, auth=False, timeout=300)
+        return {"type": "input_audio", "input_audio": {"data": base64.b64encode(raw).decode(),
+                                                       "format": _audio_format(ref, raw)}}
+    p = Path(ref).expanduser()
+    if not p.is_file(): die(f"file not found: {ref}")
+    raw = p.read_bytes()
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(raw).decode(),
+                                                   "format": _audio_format(p.name, raw)}}
+
 def _audio_ref(r):
-    if r.startswith(("http://", "https://")): return {"type": "input_audio", "input_audio": {"url": r}}
-    p = Path(r).expanduser()
-    if not p.is_file(): die(f"file not found: {r}")
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(p.read_bytes()).decode(),
-                                                   "format": AUDIO_EXT.get(p.suffix.lower(), "mp3")}}
+    return audio_part(r, url_ok=True)
 
 def cmd_transcribe(http, cfg, a):
     t = cfg["tasks"].get("transcribe", {})
@@ -653,10 +727,7 @@ def cmd_chat(http, cfg, a):
     content = [{"type": "text", "text": a.prompt}]
     for f in a.file or []:
         k = kind_of(f)
-        if k == "audio" and not f.startswith("http"):
-            p = Path(f).expanduser()
-            content.append({"type": "input_audio", "input_audio": {"data": base64.b64encode(p.read_bytes()).decode(),
-                                                                   "format": AUDIO_EXT.get(p.suffix.lower(), "mp3")}})
+        if k == "audio": content.append(audio_part(f, http, url_ok=False, dry_run=a.dry_run))
         elif k == "video": content.append({"type": "video_url", "video_url": {"url": to_data_url(f)}})
         elif k == "pdf": content.append({"type": "file", "file": {"filename": Path(f).name, "file_data": to_data_url(f)}})
         else: content.append({"type": "image_url", "image_url": {"url": to_data_url(f)}})
@@ -698,8 +769,14 @@ def cmd_embed(http, cfg, a):
 def cmd_raw(http, cfg, a):
     body = None
     if a.json: body = json.loads(Path(a.json).read_text() if Path(a.json).is_file() else a.json)
-    raw = http.request(a.method.upper(), a.path if a.path.startswith("http") else "/" + a.path.lstrip("/").removeprefix("api/v1/"),
-                       body, timeout=1800)
+    if a.path.startswith(("http://", "https://")):
+        if not is_openrouter_url(a.path):
+            die(f"raw calls OpenRouter only; {urlsplit(a.path).hostname or a.path} is not an OpenRouter host. "
+                "Give an API path such as /credits, or download other links with curl.")
+        url = a.path
+    else:
+        url = "/" + a.path.lstrip("/").removeprefix("api/v1/")
+    raw = http.request(a.method.upper(), url, body, timeout=1800)
     if a.out: p = out_path(a.out, "response", sniff_ext(raw, ".json")); p.write_bytes(raw); print(f"SAVED: {p}")
     else:
         try: print(json.dumps(json.loads(raw), indent=2, ensure_ascii=False)[:20000])
@@ -754,7 +831,8 @@ def cmd_doctor(http, cfg, a):
         if not key:
             print("In a claude.ai chat (no secret store): run `setup-key` to build an "
                   f"'{KEY_SKILL}' skill that holds the key and survives updates of this skill.")
-        return
+        sys.stdout.flush()
+        sys.exit(1)
     try:
         c = http.json("GET", "/credits", timeout=30).get("data", {})
         if c: print(f"credits: {c.get('total_credits', 0) - c.get('total_usage', 0):.2f} USD left")
@@ -790,7 +868,7 @@ def _lookup_cost(http, gid, max_wait):
     while True:
         req = urllib.request.Request(f"{API}/generation?id={gid}", headers=http.headers())
         try:
-            d = json.loads(urllib.request.urlopen(req, timeout=30).read()).get("data", {})
+            d = json.loads(http.opener.open(req, timeout=30).read()).get("data", {})
             cost = d.get("total_cost", d.get("usage"))
             if cost is not None: return print(f"COST: {_usd(cost)}")
         except urllib.error.HTTPError as e:
@@ -934,7 +1012,7 @@ def main():
 
     p = sub.add_parser("embed", help="text embeddings"); p.add_argument("--text", action="append"); p.add_argument("--text-file"); common(p)
 
-    p = sub.add_parser("raw", help="call any OpenRouter endpoint"); p.add_argument("method"); p.add_argument("path")
+    p = sub.add_parser("raw", help="call any OpenRouter endpoint (an API path, or a full openrouter.ai URL)"); p.add_argument("method"); p.add_argument("path")
     p.add_argument("--json", help="request body (JSON string or file)"); p.add_argument("--out")
 
     p = sub.add_parser("models", help="list models in a catalog, newest first")
@@ -942,7 +1020,7 @@ def main():
     p.add_argument("--limit", type=int, default=25); p.add_argument("--refresh", action="store_true")
 
     p = sub.add_parser("resolve", help="show which model each task and family resolves to right now"); p.add_argument("--refresh", action="store_true")
-    sub.add_parser("doctor", help="check the key, auth and credits")
+    sub.add_parser("doctor", help="check the key, auth and credits (exit code 1 when auth fails)")
     p = sub.add_parser("setup-key", help="package the key as a separate 'openrouter-key' skill (for claude.ai chats; survives updates)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--from-file", help="file with OPENROUTER_API_KEY=... or the bare key (e.g. a .env the user attached)")
