@@ -68,9 +68,17 @@ example `~/.claude/skills/openrouter`. It needs only Python 3.9+, no packages.
 ## Add your OpenRouter key
 
 Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
-and add credits. Then choose one:
+and add credits. Where the key goes depends on where you use Claude:
 
-**Network secret (recommended in Claude cloud sessions).** The key stays
+| Where you use the skill | Put the key in | Why |
+|---|---|---|
+| Claude Code: CLI cloud sessions, claude.ai/code, desktop and mobile cloud tasks, scheduled tasks | a **network secret** on the cloud environment | Claude never sees the key, and every session in that environment gets it |
+| Regular claude.ai chats (web, desktop, mobile) | the **`openrouter-key` skill** that this skill makes for you | chats have no secret store; the key lives in its own tiny skill, so updating this skill never loses it |
+| Claude Code on your own machine, other agents | `OPENROUTER_API_KEY` or a `.env` file | standard local setup |
+
+### Claude Code: network secret
+
+**Network secret (the right way in Claude Code cloud sessions).** The key stays
 outside the session and Claude never sees it. Secrets belong to a cloud
 environment, and every cloud session that uses that environment (web,
 desktop, mobile, scheduled tasks) gets them.
@@ -92,6 +100,41 @@ Start a new session in that environment and run `doctor` to confirm. When the
 skill finds no key locally, it sends requests without an Authorization header
 and the proxy attaches the secret on the way out.
 
+The secret belongs to one environment. A session that started before you
+added it, or that runs in another environment (project threads use the
+project's environment), will not get it: `doctor` then reports HTTP 401.
+
+### Regular claude.ai chats: let the skill save the key
+
+Chats have no secret store, and a key placed inside this skill would vanish
+on the next update. So the skill keeps the key in a separate skill,
+`openrouter-key`, that holds only a `.env` file and is never updated from
+GitHub. The script finds it automatically wherever Claude mounts it.
+
+1. In a chat, ask Claude: "set up my OpenRouter key".
+2. Choose how to hand over the key:
+   - **Claude saves it:** attach a `.env` or text file with the key, or paste
+     it. Claude checks it with OpenRouter and builds `openrouter-key.skill`.
+     A pasted key stays in that chat's history, so consider a separate key
+     with a credit limit for chats.
+   - **Key never enters the chat:** Claude builds the package with an empty
+     template. Unzip it, put your key after `OPENROUTER_API_KEY=` in
+     `openrouter-key/.env`, and zip the `openrouter-key` folder again.
+3. Save `openrouter-key.skill` from the file card, or upload it under
+   **Customize > Skills**. From the next chat on, `doctor` shows
+   `key source: openrouter-key skill`.
+4. Allow the chat to reach `openrouter.ai`: **Settings > Capabilities** on
+   personal plans, **Admin settings > Capabilities** on Team and Enterprise.
+   "Package managers only" does not include it; add `openrouter.ai` to the
+   allowed domains or allow all domains.
+
+To change the key, repeat the steps; the new package replaces the old one.
+To remove it, delete the `openrouter-key` skill. Any skill and Claude in any
+chat can read the file, as with any key stored in a skill, so use a key you
+can revoke.
+
+### Local: environment variable or .env
+
 **Environment variable.** `OPENROUTER_API_KEY=sk-or-v1-...`
 
 **`.env` file** in the folder you work in:
@@ -106,7 +149,7 @@ Check the setup by asking Claude to "run the OpenRouter doctor", or run:
 python3 scripts/openrouter.py doctor
 ```
 
-Do not paste the key into a chat.
+Outside the chat key setup above, do not paste the key into a chat.
 
 ## Choose your own defaults
 
@@ -175,6 +218,7 @@ python3 $S chat "What is in this chart?" --file chart.png --model latest:anthrop
 python3 $S models video --limit 10
 python3 $S resolve
 python3 $S raw GET /credits
+python3 $S setup-key --from-file my.env       # chats: build openrouter-key.skill
 ```
 
 Every generation command accepts `--model`, `--out`, `--dry-run` (print the

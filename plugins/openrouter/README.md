@@ -20,13 +20,18 @@ In the Claude apps, upload `openrouter-plugin.zip` from the latest release under
 
 ## Setup
 
-Add an OpenRouter key in one of three ways:
+Add an OpenRouter key the way that fits where you use Claude:
 
-- a network secret for `openrouter.ai` and `*.openrouter.ai` (header
-  `Authorization`, prefix `Bearer`) in a Claude cloud environment, so Claude
-  never sees the key;
-- the `OPENROUTER_API_KEY` environment variable;
-- a `.env` file with `OPENROUTER_API_KEY=...` in the working folder.
+- **Claude Code cloud sessions** (claude.ai/code, cloud tasks, scheduled
+  tasks): a network secret for `openrouter.ai` and `*.openrouter.ai` (header
+  `Authorization`, prefix `Bearer`) on the cloud environment, so Claude never
+  sees the key.
+- **Regular claude.ai chats:** ask Claude to "set up my OpenRouter key". The
+  skill saves the key as a separate `openrouter-key` skill for you to save,
+  so updates of this plugin never lose it. Allow `openrouter.ai` under
+  Settings > Capabilities.
+- **Locally:** the `OPENROUTER_API_KEY` environment variable or a `.env` file
+  with `OPENROUTER_API_KEY=...` in the working folder.
 
 Then ask Claude to run the OpenRouter doctor to confirm the key works.
 

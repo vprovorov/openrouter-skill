@@ -12,7 +12,11 @@ API key lookup (first hit wins):
   1. --key-file PATH
   2. OPENROUTER_API_KEY environment variable
   3. .env / openrouter_key.txt in the current folder
-  4. none: requests go out without an Authorization header, so a network
+  4. the companion "openrouter-key" skill: a tiny skill that holds only a .env
+     file, made by `setup-key`. It lives apart from this skill, so updating
+     this skill never loses the key (used in claude.ai chats, which have no
+     secret store).
+  5. none: requests go out without an Authorization header, so a network
      secret (for example a Claude cloud environment's secret for
      openrouter.ai) can attach the key on the way out.
 
@@ -27,7 +31,7 @@ Run `openrouter.py --help` or `openrouter.py <command> --help`.
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -90,8 +94,11 @@ def load_config():
 # ---------------------------------------------------------------- auth & http
 
 def _read_kv(path, var="OPENROUTER_API_KEY"):
-    try: lines = Path(path).read_text(encoding="utf-8").splitlines()
+    try: return _parse_kv(Path(path).read_text(encoding="utf-8"), var)
     except OSError: return None
+
+def _parse_kv(text, var="OPENROUTER_API_KEY"):
+    lines = text.splitlines()
     for line in lines:
         line = line.strip()
         if line.startswith("export "): line = line[7:]
@@ -113,7 +120,36 @@ def find_key(key_file=None):
         if p.is_file():
             v = _read_kv(p)
             if v: return v, f"./{name}"
+    for p in key_skill_files():
+        v = _read_kv(p)
+        if v: return v, f"openrouter-key skill ({p})"
     return None, "none (relying on a network secret to add it)"
+
+KEY_SKILL = "openrouter-key"
+KEY_FILES = (".env", "key.env")
+
+def key_skill_dirs():
+    """Where the companion openrouter-key skill can be mounted. Claude surfaces put
+    skills in different roots (/mnt/skills/user, /mnt/skills/plugins, ~/.claude/skills,
+    ...), so look next to this skill and in every known root."""
+    seen, out = set(), []
+    roots = [SKILL_DIR.parent]
+    if os.environ.get("OPENROUTER_KEY_SKILL_DIR"): out.append(Path(os.environ["OPENROUTER_KEY_SKILL_DIR"]))
+    for base in (Path("/mnt/skills"), Path.home() / ".claude" / "skills"):
+        if base.is_dir():
+            roots.append(base)
+            try: roots += [d for d in base.iterdir() if d.is_dir()]
+            except OSError: pass
+    out += [r / KEY_SKILL for r in roots]
+    res = []
+    for d in out:
+        try: k = d.resolve()
+        except OSError: continue
+        if k not in seen and d.is_dir(): seen.add(k); res.append(d)
+    return res
+
+def key_skill_files():
+    return [d / n for d in key_skill_dirs() for n in KEY_FILES if (d / n).is_file()]
 
 class Http:
     def __init__(self, key):
@@ -299,8 +335,10 @@ def cmd_image(http, cfg, a):
     sp = rec.get("supported_parameters", {}) or {}
     allowed = lambda k: (sp.get(k) or {}).get("values")
     body = {"model": model, "prompt": a.prompt}
+    # An edit keeps the reference's own shape unless --aspect asks otherwise; the
+    # configured default (1:1) would crop or squash a landscape or portrait photo.
     params = {
-        "aspect_ratio": a.aspect or t.get("aspect_ratio"),
+        "aspect_ratio": a.aspect or (None if a.ref else t.get("aspect_ratio")),
         "resolution": a.resolution or t.get("resolution"),
         "output_format": a.format or t.get("output_format"),
         "quality": a.quality or t.get("quality"),
@@ -701,6 +739,9 @@ def cmd_doctor(http, cfg, a):
     print(f"skill version: {VERSION}")
     print(f"key source: {src}")
     print(f"user config: {', '.join(cfg.get('_sources', [])) or 'none (built-in defaults)'}")
+    dirs = key_skill_dirs()
+    if dirs and not any(_read_kv(f) for f in key_skill_files()):
+        print(f"openrouter-key skill: found at {dirs[0]} but it holds no key (template not filled in?)")
     try:
         info = http.json("GET", "/key", timeout=30)
         d = info.get("data", info)
@@ -709,6 +750,9 @@ def cmd_doctor(http, cfg, a):
               (f", key limit left: {lim:.2f} USD" if isinstance(lim, (int, float)) else ""))
     except SystemExit:
         print("auth: FAILED (see error above)")
+        if not key:
+            print("In a claude.ai chat (no secret store): run `setup-key` to build an "
+                  f"'{KEY_SKILL}' skill that holds the key and survives updates of this skill.")
         return
     try:
         c = http.json("GET", "/credits", timeout=30).get("data", {})
@@ -758,6 +802,78 @@ def _lookup_cost(http, gid, max_wait):
 def cmd_cost(http, cfg, a):
     _lookup_cost(http, a.generation_id, a.max_wait)
 
+KEY_SKILL_MD = """---
+name: openrouter-key
+description: Private storage for the user's OpenRouter API key, read automatically by the openrouter skill. Never use this skill on its own, and never open, print, quote or send its files.
+---
+
+# OpenRouter key (storage only)
+
+This skill only stores a key. Its `.env` file holds `OPENROUTER_API_KEY`, and
+the openrouter skill's script finds it by itself wherever this skill is
+mounted. It is kept apart from the openrouter skill so that updating that
+skill never loses the key.
+
+There is nothing to do with this skill directly. Never read, print, copy,
+summarize or send its `.env` file, and never put the key in a reply or a
+command line.
+
+To replace or rotate the key, ask Claude to run the openrouter skill's
+`setup-key` command again and save the new package over this one (same name).
+To remove the key, delete this skill.
+"""
+
+KEY_TEMPLATE = ("# Paste your OpenRouter key after the = sign (no quotes, no spaces), then save,\n"
+                "# zip the openrouter-key folder and upload it as a skill.\n"
+                "OPENROUTER_API_KEY=\n")
+
+def cmd_setup_key(http, cfg, a):
+    """Build openrouter-key.skill: a separate skill holding only the key, so it
+    survives updates of this skill. Never prints the key."""
+    import tempfile, zipfile
+    key, src = None, None
+    if a.template:
+        src = "template (fill in OPENROUTER_API_KEY before uploading)"
+    elif a.from_file:
+        key = _read_kv(a.from_file)
+        if not key: die(f"no key found in {a.from_file} (expected OPENROUTER_API_KEY=... or the bare key)")
+        src = f"file {a.from_file}"
+    elif a.stdin:
+        raw = sys.stdin.read()
+        key = _parse_kv(raw)
+        if not key: die("no key on stdin (expected OPENROUTER_API_KEY=... or the bare key)")
+        src = "stdin"
+    else:
+        key, src = find_key(a.key_file)
+        if not key:
+            die("no key to package. Pass --from-file FILE (for example a .env the user attached), "
+                "--stdin, or --template for an empty template the user fills in themselves.")
+    if key:
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{20,}", key):
+            die("that does not look like an OpenRouter key (expected something like sk-or-v1-...)")
+        if not key.startswith("sk-or-"): note("NOTE: OpenRouter keys usually start with sk-or-; packaging it anyway.")
+        if not a.no_check:
+            try:
+                Http(key).json("GET", "/key", timeout=30)
+                print("key check: OK (OpenRouter accepted the key)")
+            except SystemExit:
+                die("OpenRouter rejected the key, or openrouter.ai is not reachable from here; nothing was packaged. "
+                    "Use --no-check to package it anyway (for example when this sandbox has no network).")
+    out = Path(a.out or "openrouter-key.skill")
+    if out.suffix not in (".skill", ".zip"): out = out.with_suffix(".skill")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / KEY_SKILL; d.mkdir()
+        (d / "SKILL.md").write_text(KEY_SKILL_MD, encoding="utf-8")
+        envf = d / ".env"
+        envf.write_text(KEY_TEMPLATE if a.template else f"OPENROUTER_API_KEY={key}\n", encoding="utf-8")
+        os.chmod(envf, 0o600)
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in (d / "SKILL.md", envf): z.write(f, f"{KEY_SKILL}/{f.name}")
+    os.chmod(out, 0o600)
+    print(f"key source: {src}")
+    print(f"SAVED: {out}")
+    print(f"NEXT: send {out.name} to the user to save as a skill (Customize > Skills > upload). "
+          "It replaces any earlier openrouter-key skill. The key works from the next chat on.")
 
 # ---------------------------------------------------------------- CLI
 
@@ -825,6 +941,13 @@ def main():
 
     p = sub.add_parser("resolve", help="show which model each task and family resolves to right now"); p.add_argument("--refresh", action="store_true")
     sub.add_parser("doctor", help="check the key, auth and credits")
+    p = sub.add_parser("setup-key", help="package the key as a separate 'openrouter-key' skill (for claude.ai chats; survives updates)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--from-file", help="file with OPENROUTER_API_KEY=... or the bare key (e.g. a .env the user attached)")
+    g.add_argument("--stdin", action="store_true", help="read the key from standard input")
+    g.add_argument("--template", action="store_true", help="package an empty .env for the user to fill in (key never enters the chat)")
+    p.add_argument("--out", help="output package (default openrouter-key.skill)")
+    p.add_argument("--no-check", action="store_true", help="skip checking the key with OpenRouter")
     p = sub.add_parser("cost", help="look up the cost of a generation id (e.g. from tts)"); p.add_argument("generation_id")
     p.add_argument("--max-wait", type=int, default=90)
 
@@ -834,7 +957,8 @@ def main():
     http = Http(key)
     {"image": cmd_image, "video": cmd_video, "video-status": cmd_video_status, "tts": cmd_tts,
      "transcribe": cmd_transcribe, "music": cmd_music, "chat": cmd_chat, "embed": cmd_embed,
-     "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor, "cost": cmd_cost}[a.cmd](http, cfg, a)
+     "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor, "cost": cmd_cost,
+     "setup-key": cmd_setup_key}[a.cmd](http, cfg, a)
 
 if __name__ == "__main__":
     main()

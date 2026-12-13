@@ -21,19 +21,62 @@ should land; pass `--out` for a specific file name.
 ## Before the first call
 
 Run `python3 scripts/openrouter.py doctor`. It reports where the key comes from
-and whether OpenRouter accepts it. If auth fails, tell the user the options
-(do not ask them to paste the key into the chat):
+and whether OpenRouter accepts it. If auth fails, the right fix depends on
+where you are running:
 
-1. **Network secret** (Claude cloud environments, preferred: Claude never sees
-   the key). Environment settings > Network secrets > Add secret; allowed
-   websites `openrouter.ai` and `*.openrouter.ai`; header `Authorization`,
-   prefix `Bearer`, value = the key. With no key found locally the script sends
-   requests without an Authorization header so the secret can be attached.
-2. `OPENROUTER_API_KEY` environment variable.
-3. A `.env` file with `OPENROUTER_API_KEY=sk-or-v1-...` in the working folder,
-   or `--key-file PATH`.
+**Claude Code and other cloud sessions** (claude.ai/code, desktop or mobile
+cloud tasks, scheduled tasks, Claude Code CLI): use a **network secret**.
+Claude never sees the key. Tell the user: in the session, **⋯** next to the
+title > Edit environment > Network secrets > Add secret; allowed websites
+`openrouter.ai` and `*.openrouter.ai`; header `Authorization`, prefix
+`Bearer`, value = the key; then start a new session in that environment. The
+secret belongs to that one environment, so the session must use it (project
+threads use the project's environment). With no key found locally the script
+sends requests without an Authorization header so the secret can be attached.
+Do not ask for the key in the chat here. `OPENROUTER_API_KEY` or `--key-file`
+also work locally.
 
-Never print, echo or log the key.
+**Regular claude.ai chats** (no secret store): the skill saves the key itself
+as a separate tiny skill, `openrouter-key`, that holds only a `.env` file.
+It lives apart from this skill, so updating or reinstalling this skill never
+loses the key. See "Set up the key for chats" below.
+
+Never print, echo or log the key, and never put it on a command line.
+
+## Set up the key for chats
+
+Use when `doctor` fails in a regular chat, or the user asks to set up, add or
+change their OpenRouter key there.
+
+1. Offer the two ways and let the user choose:
+   - **Claude saves it** (easiest): the user attaches a `.env` or text file
+     with the key, or pastes it. Say once that a pasted key stays in this
+     chat's history, and suggest a separate OpenRouter key with a credit
+     limit for chats.
+   - **Key never enters the chat**: you build a package with an empty
+     template; the user unzips it, fills in `.env` on their computer, zips
+     the `openrouter-key` folder again and uploads it.
+2. Build the package in the outputs folder:
+   - attached file: `setup-key --from-file PATH`
+   - pasted key: write it to a temporary file with the file tool (not echo or
+     a command line), run `setup-key --from-file THAT_FILE`, then delete it
+   - template: `setup-key --template`
+   `setup-key` checks the key with OpenRouter first and packages nothing if
+   it is rejected (add `--no-check` only when the sandbox cannot reach
+   openrouter.ai).
+3. Send `openrouter-key.skill` to the user with your file-sending tool. Tell
+   them they can save it from the file card or upload it under Customize >
+   Skills; it replaces an earlier `openrouter-key`, and the key works from the
+   next chat on. To rotate the key, repeat these steps.
+4. The chat also needs network access to `openrouter.ai`: Settings >
+   Capabilities on personal plans (Admin settings > Capabilities on Team and
+   Enterprise). "Package managers only" does not include it; add
+   `openrouter.ai` to the allowed domains or allow all domains.
+
+The script finds the key skill by itself (`/mnt/skills/*/openrouter-key/.env`,
+`~/.claude/skills/openrouter-key/.env`, or next to this skill). Lookup order:
+`--key-file`, `OPENROUTER_API_KEY`, `.env` in the working folder, the
+`openrouter-key` skill, then the network secret.
 
 ## Prompt guides: read before writing a prompt
 
@@ -52,7 +95,7 @@ structure the prompt, and worked examples. Read the matching one first:
 | Task | Command |
 |---|---|
 | Image | `image "PROMPT" [--aspect 16:9] [--resolution 2K] [--transparent] [--format png\|webp\|svg] [--ref IMG ...]` |
-| Image edit | `image "WHAT TO CHANGE" --ref original.png` |
+| Image edit | `image "WHAT TO CHANGE" --ref original.png` (keeps the original's aspect ratio unless `--aspect` is given) |
 | Video | `video "PROMPT" [--duration 8] [--resolution 1080p] [--aspect 9:16] [--no-audio] [--first-frame IMG] [--last-frame IMG] [--ref IMG\|VIDEO\|AUDIO ...]` |
 | Video edit/extend | `video "PROMPT" --previous-job JOB_ID --task extend` |
 | Resume a video | `video-status JOB_ID --out clip.mp4` |
@@ -65,6 +108,7 @@ structure the prompt, and worked examples. Read the matching one first:
 | Anything else | `raw POST /images/jobs --json body.json` (any endpoint) |
 | Discover | `models [image\|video\|tts\|stt\|chat\|embed] [--search NAME]`, `resolve` |
 | Cost of a generation | `cost GENERATION_ID` (TTS prints its id; the cost is posted ~20 s later) |
+| Key for chats | `setup-key --from-file FILE` / `--template` (builds `openrouter-key.skill`) |
 
 Every generation command takes `--model`, `--out`, `--extra '{json}'` (merged
 into the request for provider-specific options), `--dry-run` and `--refresh`.
