@@ -12,7 +12,8 @@ updating the plugin.
 In Claude Code:
 
 ```
-/plugin install openrouter --marketplace vprovorov/openrouter-skill
+claude plugin marketplace add vprovorov/openrouter-skill
+claude plugin install openrouter@openrouter-skill
 ```
 
 In the Claude apps, upload `openrouter-plugin.zip` from the latest release under Plugins > Add > Upload plugin.
