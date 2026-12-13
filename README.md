@@ -244,7 +244,19 @@ plugins/openrouter/skills/openrouter/
   SKILL.md                               instructions Claude follows
   config.json                            built-in families and defaults
   scripts/openrouter.py                  the CLI (standard library only)
+.github/workflows/release.yml            builds openrouter-plugin.zip and publishes a release
+.github/release-notes/vX.Y.Z.md          notes for each release
 ```
+
+## Releasing a new version
+
+1. Bump the version in `plugins/openrouter/.claude-plugin/plugin.json` and
+   `VERSION` in `scripts/openrouter.py` (the workflow refuses a mismatch).
+2. Optionally add `.github/release-notes/vX.Y.Z.md`; without it GitHub writes
+   notes from the commits.
+3. Push a tag `vX.Y.Z`, or open **Actions > Release > Run workflow** and enter
+   `X.Y.Z`. The workflow builds `openrouter-plugin.zip` and publishes the
+   release, so the install link above always points at the newest plugin.
 
 Contributions of new families are welcome: add them to `config.json` with a
 regex that matches only one model line, and check them with `resolve`.
