@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. **Never paste your OpenRouter key** here, in logs or in screenshots.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you asked Claude (or the command you ran), what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `doctor`
+      description: Ask Claude to "run the OpenRouter doctor", or run `python3 scripts/openrouter.py doctor`, and paste the output. It never prints the key.
+      render: text
+  - type: textarea
+    id: error
+    attributes:
+      label: Error or command output
+      description: The full error, plus any `MODEL_USED`, `NOTE` or `UPDATE` lines.
+      render: text
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where do you use the skill?
+      options:
+        - claude.ai chat (web, desktop or mobile)
+        - Claude Code cloud session (claude.ai/code, cloud or scheduled task)
+        - Claude Code on my own machine
+        - Another agent
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Skill version
+      description: The first line of `doctor` output, e.g. 1.3.2
