@@ -1,9 +1,11 @@
 # Publishes a GitHub release with openrouter-plugin.zip (the file the Claude
 # apps upload under Plugins > Add > Upload plugin).
 #
-# Two ways to release a version X.Y.Z:
-#   1. Push a tag:            git tag vX.Y.Z && git push origin vX.Y.Z
-#   2. Without git:           Actions > Release > Run workflow, enter X.Y.Z
+# Three ways to release a version X.Y.Z:
+#   1. Bump the version:      a push to main that changes the version in
+#                             plugin.json releases it (no tag needed)
+#   2. Push a tag:            git tag vX.Y.Z && git push origin vX.Y.Z
+#   3. Without git:           Actions > Release > Run workflow, enter X.Y.Z
 #
 # The version must match plugins/openrouter/.claude-plugin/plugin.json.
 # Release notes come from .github/release-notes/vX.Y.Z.md when that file
@@ -13,6 +15,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: ["plugins/openrouter/.claude-plugin/plugin.json"]
   workflow_dispatch:
     inputs:
       version:
@@ -39,6 +43,13 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             v="${INPUT_VERSION#v}"
+          elif [ "$GITHUB_REF_TYPE" = "branch" ]; then
+            # push to main touching plugin.json: release only if this version is new
+            v=$(python3 -c 'import json;print(json.load(open("plugins/openrouter/.claude-plugin/plugin.json"))["version"])')
+            if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
+              echo "v$v is already released; plugin.json changed without a version bump, nothing to do"
+              echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
           else
             v="${GITHUB_REF_NAME#v}"
           fi
@@ -54,15 +65,18 @@ jobs:
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
 
       - name: Check the skill
+        if: steps.v.outputs.skip != 'true'
         run: python3 -m py_compile plugins/openrouter/skills/openrouter/scripts/openrouter.py
 
       - name: Build openrouter-plugin.zip
+        if: steps.v.outputs.skip != 'true'
         run: |
           cd plugins/openrouter
           zip -qr -X "$GITHUB_WORKSPACE/openrouter-plugin.zip" . -x '*__pycache__*' '*.pyc' '.DS_Store'
           unzip -l "$GITHUB_WORKSPACE/openrouter-plugin.zip"
 
       - name: Publish the release
+        if: steps.v.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.v.outputs.tag }}

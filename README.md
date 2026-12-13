@@ -271,9 +271,12 @@ plugins/openrouter/skills/openrouter/
    `VERSION` in `scripts/openrouter.py` (the workflow refuses a mismatch).
 2. Optionally add `.github/release-notes/vX.Y.Z.md`; without it GitHub writes
    notes from the commits.
-3. Push a tag `vX.Y.Z`, or open **Actions > Release > Run workflow** and enter
-   `X.Y.Z`. The workflow builds `openrouter-plugin.zip` and publishes the
-   release, so the install link above always points at the newest plugin.
+3. Merge or push the change to `main`. A push to `main` that changes
+   `plugin.json` starts the release by itself when its version has no tag
+   yet; if the version was already released, the run does nothing. You can
+   also push a tag `vX.Y.Z`, or open **Actions > Release > Run workflow** and
+   enter `X.Y.Z`. The workflow builds `openrouter-plugin.zip` and publishes
+   the release, so the install link above always points at the newest plugin.
 
 Contributions of new families are welcome: add them to `config.json` with a
 regex that matches only one model line, and check them with `resolve`.
