@@ -1,9 +1,9 @@
 # OpenRouter skill for Claude
 
 Give Claude one skill that generates **images, video, speech, music and
-transcripts**, chats with any model about images, PDFs, audio or video, and
-calls any other [OpenRouter](https://openrouter.ai) endpoint. Add your
-OpenRouter key once and ask in plain language:
+transcripts**, and calls any other [OpenRouter](https://openrouter.ai)
+endpoint when you ask for a specific model. Add your OpenRouter key once and
+ask in plain language:
 
 > "Make a 16:9 poster of a lighthouse in a storm, 2K"
 > "Turn this photo into a 6 second video with sound"
@@ -15,6 +15,13 @@ The skill never pins a model version. It keeps **model families** (Nano
 Banana, GPT Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) and reads
 OpenRouter's live catalog to use the newest model in each family. When a
 provider ships a new version, you get it without updating the skill.
+
+The skill adds to Claude, it does not replace it. Claude still does all the
+text work (writing, summarizing, translating, code, analysis) and reads your
+PDFs, images and documents itself. OpenRouter is called only for what Claude
+cannot do on its own: generating media, listening to audio and video, or when
+you explicitly ask for another model. That keeps your costs down and your
+files with Claude unless a third-party model is actually needed.
 
 This is a community project. It is not made or endorsed by OpenRouter or
 Anthropic.
@@ -28,7 +35,7 @@ Anthropic.
 | Speech: voices, inline audio tags, dialogue, voice cloning | `eleven` (ElevenLabs, voice `liam`) | `gemini-tts` |
 | Transcription: languages, diarization, timestamps | `scribe` (ElevenLabs) | `gemini-transcribe`, `gpt-transcribe` |
 | Music | `lyria` (Google) | `lyria-clip` |
-| Chat with attachments | `openrouter/auto` | any of 400+ models |
+| Ask another model, or about audio and video Claude cannot hear | `openrouter/auto` | any of 400+ models |
 | Embeddings, rerank, image jobs, anything else | | `raw` command |
 
 Run `resolve` to see which exact model each family points to today.
@@ -231,7 +238,7 @@ python3 $S video "she turns and smiles" --first-frame portrait.png --model veo
 python3 $S tts "Welcome back!" --voice sarah --instructions "warm, upbeat"
 python3 $S transcribe interview.mp3 --diarize --language en --out interview.json
 python3 $S music "lo-fi hip hop, 80 bpm, rainy evening, instrumental"
-python3 $S chat "What is in this chart?" --file chart.png --model latest:anthropic
+python3 $S chat "What is said in this clip?" --file clip.mp4 --model latest:google
 python3 $S models video --limit 10
 python3 $S resolve
 python3 $S raw GET /credits

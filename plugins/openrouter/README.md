@@ -40,6 +40,9 @@ Then ask Claude to run the OpenRouter doctor to confirm the key works.
 
 Ask in plain language: "make a 16:9 poster of ...", "animate this photo",
 "read this aloud", "transcribe this recording", "compose a short jingle".
+Claude keeps doing all text work and reads PDFs, images and documents itself;
+the skill calls OpenRouter only for media and audio/video Claude cannot handle,
+or when you ask for a specific model.
 Change defaults with `~/.config/openrouter-skill/config.json` or
 `OPENROUTER_<TASK>_MODEL` environment variables. See the repository README for
 the full guide. Not affiliated with OpenRouter or Anthropic. MIT license.
