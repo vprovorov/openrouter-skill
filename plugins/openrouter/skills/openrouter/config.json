@@ -1,5 +1,5 @@
 {
-  "_comment": "Model preferences for the openrouter skill. Each task uses a family (a regex over model ids; the newest matching model by release date wins, so new versions are picked up automatically) or a pinned exact model id. Pin with \"model\" to stop auto-updates for that task.",
+  "_comment": "Model preferences for the openrouter skill. Each task uses a family or a pinned exact model id. A family is a regex over model ids: among the matches in OpenRouter's live catalog (cached 6 hours) the highest version number in the id wins and the release date breaks ties; \"rank\": \"created\" ranks by release date alone. New versions are picked up when the catalog is reloaded; this file itself never changes. chat and embed are pinned below. Pin with \"model\" to stop auto-updates for a task.",
 
   "families": {
     "nano-banana":  {"match": "^google/gemini-nano-banana-[0-9.]+$", "catalog": "image"},

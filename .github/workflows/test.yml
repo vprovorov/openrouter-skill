@@ -1,0 +1,26 @@
+# Runs the regression tests (standard library only, local HTTP servers,
+# no key, network access or credits) on every push and pull request.
+# Uses the official python images: setup-python no longer ships 3.9 for
+# the current ubuntu-latest, and the skill promises Python 3.9+.
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    container: python:${{ matrix.python }}-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: python --version
+      - run: python -m py_compile plugins/openrouter/skills/openrouter/scripts/openrouter.py
+      - run: python -m unittest discover -s tests -v
