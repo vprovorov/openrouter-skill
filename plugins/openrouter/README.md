@@ -7,34 +7,37 @@ Image, FLUX, Veo, Seedance, ElevenLabs, Lyria and more) that resolve to the
 newest model in OpenRouter's live catalog (cached six hours), so new releases
 are used without updating the plugin.
 
-## Install
+## Install and set up
 
-In Claude Code:
+Get a key at openrouter.ai/settings/keys, then pick the guide for where you
+use Claude. Full steps are in the repository README.
 
-```
-claude plugin marketplace add vprovorov/openrouter-skill
-claude plugin install openrouter@openrouter-skill
-```
+**A. Claude Code (plugin + network secret).**
 
-In the Claude apps, upload `openrouter-plugin.zip` from the latest release under Plugins > Add > Upload plugin.
+1. Install: in the CLI run
+   `claude plugin marketplace add vprovorov/openrouter-skill`, then
+   `claude plugin install openrouter@openrouter-skill`. For cloud sessions
+   (claude.ai/code, cloud and scheduled tasks), upload `openrouter-plugin.zip`
+   from the latest release under Plugins > Add > Upload plugin.
+2. Key: add a network secret on the cloud environment (session menu > More >
+   Edit environment > Network secrets): type Bearer, websites `openrouter.ai`
+   and `*.openrouter.ai`, header `Authorization`, prefix `Bearer`. Claude never
+   sees the key. On your own machine, set `OPENROUTER_API_KEY` or a `.env` file
+   instead.
+3. Check: start a new session and ask Claude to run the OpenRouter doctor.
 
-## Setup
+**B. Claude chats (skill + key skill).**
 
-Add an OpenRouter key the way that fits where you use Claude:
+1. Install: upload `openrouter-plugin.zip` from the latest release under
+   Plugins > Add > Upload plugin.
+2. Network: allow `openrouter.ai` under Settings > Capabilities.
+3. Key: ask Claude to "set up my OpenRouter key". It builds a separate
+   `openrouter-key` skill (one `key.env` file) for you to save, so updates of
+   this plugin never lose the key.
+4. Check: ask Claude to run the OpenRouter doctor.
 
-- **Claude Code cloud sessions** (claude.ai/code, cloud tasks, scheduled
-  tasks): a network secret for `openrouter.ai` and `*.openrouter.ai` (header
-  `Authorization`, prefix `Bearer`) on the cloud environment, so Claude never
-  sees the key.
-- **Regular claude.ai chats:** ask Claude to "set up my OpenRouter key". The
-  skill saves the key as a separate `openrouter-key` skill (one `key.env`
-  file) for you to save, so updates of this plugin never lose it. Allow
-  `openrouter.ai` under Settings > Capabilities. Cloud sessions pick up the
-  saved skill too.
-- **Locally:** the `OPENROUTER_API_KEY` environment variable or a `.env` file
-  with `OPENROUTER_API_KEY=...` in the working folder.
-
-Then ask Claude to run the OpenRouter doctor to confirm the key works.
+To update, install or upload the new release the same way; the network
+secret and the `openrouter-key` skill stay as they are.
 
 ## Use
 

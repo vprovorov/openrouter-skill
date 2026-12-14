@@ -50,49 +50,45 @@ editing, transparency), `references/speech.md` (ElevenLabs v4 audio tags,
 pauses, pronunciation, transcription), `references/video.md` and
 `references/music.md`.
 
-## Install
-
-### Claude Code (from GitHub)
-
-```bash
-claude plugin marketplace add vprovorov/openrouter-skill
-claude plugin install openrouter@openrouter-skill
-```
-
-Updates arrive with `claude plugin marketplace update openrouter-skill`.
-
-### Claude apps (web, desktop, mobile)
-
-1. Download `openrouter-plugin.zip` from the latest release (or zip the
-   `plugins/openrouter` folder yourself).
-2. In Claude, open **Plugins** in the sidebar (claude.ai/plugins), select
-   **Add**, then **Upload plugin**, and choose the zip.
-
-Older layouts show **Customize > Skills > + > Upload a skill** instead. There,
-upload a zip of the `plugins/openrouter/skills/openrouter` folder.
-
-### Any agent that reads skills
-
-Copy `plugins/openrouter/skills/openrouter` into your skills directory, for
-example `~/.claude/skills/openrouter`. It needs only Python 3.9+, no packages.
-
-## Add your OpenRouter key
+## Install and set up
 
 Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
-and add credits. Where the key goes depends on where you use Claude:
+and add credits. Then follow the one guide that matches where you use Claude.
+Each guide covers installing, adding the key, checking it and updating.
 
-| Where you use the skill | Put the key in | Why |
+| You use Claude in | Follow | The key lives in |
 |---|---|---|
-| Claude Code: CLI cloud sessions, claude.ai/code, desktop and mobile cloud tasks, scheduled tasks | a **network secret** on the cloud environment | Claude never sees the key, and every session in that environment gets it |
-| Regular claude.ai chats (web, desktop, mobile) | the **`openrouter-key` skill** that this skill makes for you | chats have no secret store; the key lives in its own tiny skill, so updating this skill never loses it. Cloud sessions pick it up too, so it also works there without a network secret |
-| Claude Code on your own machine, other agents | `OPENROUTER_API_KEY` or a `.env` file | standard local setup |
+| Claude Code: the CLI, claude.ai/code, desktop and mobile cloud tasks, scheduled tasks | [A. Claude Code](#a-claude-code-plugin--network-secret) | a **network secret** on the cloud environment (or `OPENROUTER_API_KEY` on your own machine) |
+| Regular claude.ai chats (web, desktop, mobile) | [B. Claude chats](#b-claude-chats-skill--key-skill) | a small companion skill, **`openrouter-key`**, that the skill builds for you |
 
-### Claude Code: network secret
+Never paste the key into a chat, an issue or a screenshot, except in the
+chat key setup of guide B.
 
-**Network secret (the right way in Claude Code cloud sessions).** The key stays
-outside the session and Claude never sees it. Secrets belong to a cloud
-environment, and every cloud session that uses that environment (web,
-desktop, mobile, scheduled tasks) gets them.
+### A. Claude Code: plugin + network secret
+
+The key stays outside the session as a network secret, so Claude never sees
+it. Every cloud session in that environment gets it.
+
+**1. Install the plugin.**
+
+- **Claude Code CLI** (on your machine):
+
+  ```bash
+  claude plugin marketplace add vprovorov/openrouter-skill
+  ```
+
+  ```bash
+  claude plugin install openrouter@openrouter-skill
+  ```
+
+- **Cloud sessions** (claude.ai/code, desktop and mobile cloud tasks,
+  scheduled tasks): download `openrouter-plugin.zip` from the
+  [latest release](https://github.com/vprovorov/openrouter-skill/releases/latest),
+  then in Claude open **Plugins** in the sidebar (claude.ai/plugins), select
+  **Add > Upload plugin** and choose the zip. Uploaded plugins are available in
+  your cloud sessions.
+
+**2. Add the key as a network secret.**
 
 1. Open any cloud session at [claude.ai/code](https://claude.ai/code).
 2. Select **⋯** next to the session title, then **More** > **Edit environment**.
@@ -107,20 +103,45 @@ desktop, mobile, scheduled tasks) gets them.
 4. Select **Add**. The secret is saved right away; you cannot view the value
    again afterwards.
 
-Start a new session in that environment and run `doctor` to confirm. When the
-skill finds no key locally, it sends requests without an Authorization header
-and the proxy attaches the secret on the way out.
+When the skill finds no key locally, it sends requests without an
+Authorization header and the proxy attaches the secret on the way out, only
+for OpenRouter hosts.
 
-The secret belongs to one environment. A session that started before you
-added it, or that runs in another environment (project threads use the
-project's environment), will not get it: `doctor` then reports HTTP 401.
+**On your own machine** there is no proxy: set the key as an environment
+variable, `OPENROUTER_API_KEY=sk-or-v1-...`, or put the same line in a `.env`
+file in the folder you work in.
 
-### Regular claude.ai chats: let the skill save the key
+**3. Check it.** Start a new session in that environment and ask Claude to
+"run the OpenRouter doctor". A working setup shows `auth: OK` and your
+credits. `doctor` reports HTTP 401 and exits with code 1 when the key is
+missing: the secret belongs to one environment, so a session that started
+before you added it, or runs in another environment (project threads use the
+project's environment), does not get it.
+
+**4. Update.** CLI: `claude plugin marketplace update openrouter-skill`.
+Cloud sessions: upload the new `openrouter-plugin.zip` over the old plugin.
+The network secret stays as it is.
+
+### B. Claude chats: skill + key skill
 
 Chats have no secret store, and a key placed inside this skill would vanish
 on the next update. So the skill keeps the key in a separate skill,
 `openrouter-key`, that holds only a `key.env` file and is never updated from
 GitHub. The script finds it automatically wherever Claude mounts it.
+
+**1. Install the skill.** Download `openrouter-plugin.zip` from the
+[latest release](https://github.com/vprovorov/openrouter-skill/releases/latest).
+In Claude, open **Plugins** in the sidebar (claude.ai/plugins), select
+**Add > Upload plugin** and choose the zip. Older layouts show
+**Customize > Skills > + > Upload a skill** instead; there, upload a zip of
+the `plugins/openrouter/skills/openrouter` folder.
+
+**2. Let chats reach OpenRouter.** **Settings > Capabilities** on personal
+plans, **Admin settings > Capabilities** on Team and Enterprise. "Package
+managers only" does not include it; add `openrouter.ai` to the allowed
+domains or allow all domains.
+
+**3. Create the key skill.**
 
 1. In a chat, ask Claude: "set up my OpenRouter key" (or "run setup-key").
 2. Choose how to hand over the key:
@@ -134,50 +155,43 @@ GitHub. The script finds it automatically wherever Claude mounts it.
      `openrouter-key/key.env`, and zip the `openrouter-key` folder again.
 3. Save `openrouter-key.skill` from the file card, or upload it under
    **Customize > Skills**.
-4. Tell Claude you saved it and ask it to run the doctor. A working setup
-   looks like this:
 
-   ```
-   key source: openrouter-key skill (/mnt/skills/user/openrouter-key/key.env)
-   credits: 9.87 USD left
-   ```
+**4. Check it.** Tell Claude you saved the key skill and ask it to run the
+doctor. A working setup looks like this:
 
-   The saved skill often appears in the same session within a minute; if
-   not, it works from the next chat.
-5. Allow the chat to reach `openrouter.ai`: **Settings > Capabilities** on
-   personal plans, **Admin settings > Capabilities** on Team and Enterprise.
-   "Package managers only" does not include it; add `openrouter.ai` to the
-   allowed domains or allow all domains.
+```
+key source: openrouter-key skill (/mnt/skills/user/openrouter-key/key.env)
+auth: OK
+credits: 9.87 USD left
+```
 
-The key file is `key.env`, not `.env`, on purpose: saving a skill drops
-hidden files (names that start with a dot), so a package with only `.env`
-is saved without its key. If `doctor` says
+The saved skill often appears in the same chat within a minute; if not, it
+works from the next chat.
+
+**5. Update.** Upload the new `openrouter-plugin.zip` over the old one. Leave
+`openrouter-key` alone: it is a separate skill, so the key survives.
+
+**Notes on the key skill.** The key file is `key.env`, not `.env`, on
+purpose: saving a skill drops hidden files (names that start with a dot), so
+a package with only `.env` is saved without its key. If `doctor` says
 `openrouter-key skill: found ... but it holds no key`, you saved such a
-package (from version 1.3.0, or a template you did not fill in). Ask Claude
-to run `setup-key` again and save the new package over the old one.
+package (from version 1.3.0, or a template you did not fill in); ask Claude to
+run `setup-key` again and save the new package over the old one. To change
+the key, repeat step 3; to remove it, delete the `openrouter-key` skill. Any
+skill and Claude in any chat can read the file, as with any key stored in a
+skill, so use a key you can revoke. Cloud sessions pick up the key skill
+too, so it also works there without a network secret.
 
-To change the key, repeat the steps; the new package replaces the old one.
-To remove it, delete the `openrouter-key` skill. Any skill and Claude in any
-chat can read the file, as with any key stored in a skill, so use a key you
-can revoke.
+### Other agents that read skills
 
-### Local: environment variable or .env
-
-**Environment variable.** `OPENROUTER_API_KEY=sk-or-v1-...`
-
-**`.env` file** in the folder you work in:
-
-```
-OPENROUTER_API_KEY=sk-or-v1-...
-```
-
-Check the setup by asking Claude to "run the OpenRouter doctor", or run:
+Copy `plugins/openrouter/skills/openrouter` into your skills directory, for
+example `~/.claude/skills/openrouter`, and set `OPENROUTER_API_KEY` or a
+`.env` file as on your own machine in guide A. It needs only Python 3.9+, no
+packages. Check with:
 
 ```bash
 python3 scripts/openrouter.py doctor
 ```
-
-Outside the chat key setup above, do not paste the key into a chat.
 
 ## Choose your own defaults
 
