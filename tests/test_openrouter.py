@@ -422,8 +422,15 @@ class TestSpend(Base):
                                 "--out", str(self.tmp / "c"))
         self.assertEqual(code, 0, err)  # another run has its own budget
 
-    def test_default_cap_from_config(self):
-        self.assertEqual(orr.load_config()["spend"]["max_usd_per_call"], 5)
+    def test_no_cap_by_default_and_cap_from_user_config(self):
+        self.assertIsNone(orr.load_config()["spend"]["max_usd_per_call"])
+        code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--dry-run")
+        self.assertNotIn("CAP", err)
+        cfg = self.tmp / "user.json"; cfg.write_text('{"spend": {"max_usd_per_call": 0.01}}')
+        with mock.patch.object(orr, "user_config_paths", lambda: [cfg]):
+            code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--out", str(self.tmp / "a"))
+        self.assertEqual(code, 1)
+        self.assertIn("SPEND CAP", err)
 
     def test_video_estimate_from_skus(self):
         rec = {"pricing_skus": {"duration_seconds_with_audio": "0.10", "duration_seconds_with_audio_4k": "0.30",

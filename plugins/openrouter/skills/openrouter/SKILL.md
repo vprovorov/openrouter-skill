@@ -77,13 +77,15 @@ Every call spends the user's money. Before any paid command:
    Speech, music, transcription and chat have no catalog price: estimate
    them from one short sample call.
 2. **Ask before big spends.** For more than a handful of items, or an
-   estimate over about $2 (or the user's own limit), tell the user the count,
-   the model and the estimated total and wait for a yes.
+   estimate above the limit the user or their project set, tell the user the
+   count, the model and the estimated total and wait for a yes.
 3. **Cap every run.** Pass `--run NAME --max-usd N` on every call of a job;
    the cap then covers all calls of that run together, and a call that would
-   pass it is refused before anything is sent (`SPEND CAP: ...`). Without
-   flags the built-in cap is $5 per call and $5 per run (`"spend"` in the
-   config, or `OPENROUTER_MAX_USD`). Never raise the cap on your own; ask.
+   pass it is refused before anything is sent (`SPEND CAP: ...`). There is
+   no cap unless one is set: `--max-usd`, `OPENROUTER_MAX_USD`, or
+   `"spend": {"max_usd_per_call": N, "max_usd_per_run": N}` in the user
+   config. Use the user's own limit when they have one; never raise it on
+   your own.
 4. **Report actual spend.** Each call prints `COST:` and, with `--run`,
    `RUN_SPENT: $x of $cap`. At the end of a job run `spend --run NAME` and
    tell the user what was spent and how much credit is left.
