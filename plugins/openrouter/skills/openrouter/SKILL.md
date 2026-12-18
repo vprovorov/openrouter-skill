@@ -11,7 +11,8 @@ description: >-
   Gemini Omni, Seedance, ElevenLabs, Scribe, Lyria and others). Not for
   reading PDFs, images or documents, or for writing, summarizing or
   translating text: Claude does those itself. Picks the newest model in each
-  preferred family automatically.
+  preferred family automatically, runs large image sets as half-price
+  batches, and estimates and caps spend before every call.
 ---
 
 # OpenRouter
@@ -55,6 +56,69 @@ them to OpenRouter just to have them read.
 
 When in doubt, do it with Claude and mention that OpenRouter is available if
 the user wants a specific model.
+
+**Media-only projects.** Some users allow OpenRouter for media only. Follow
+that rule even when a user asks for "another model's opinion" in passing, and
+check the project's instructions. The rule can be enforced in the script:
+`OPENROUTER_MEDIA_ONLY=1` (or `"policy": {"media_only": true}` in the user
+config) makes `chat`, `embed` and text calls through `raw` refuse, except
+for models matching `OPENROUTER_TEXT_ALLOW` (a regex, for example
+`^google/gemini` for an agreed independent fact-checker). Listening to audio
+or video with `chat --file` still works, because that is media work.
+
+## Spending: estimate first, hard cap, report what was spent
+
+Every call spends the user's money. Before any paid command:
+
+1. **Estimate.** Run it once with `--dry-run`: it prints `ESTIMATE: $x` from
+   the live catalog price (image: per image or per output token, video: per
+   second at that resolution) and sends nothing. After the first real call
+   the ledger knows the true per-image cost and later estimates use it.
+   Speech, music, transcription and chat have no catalog price: estimate
+   them from one short sample call.
+2. **Ask before big spends.** For more than a handful of items, or an
+   estimate over about $2 (or the user's own limit), tell the user the count,
+   the model and the estimated total and wait for a yes.
+3. **Cap every run.** Pass `--run NAME --max-usd N` on every call of a job;
+   the cap then covers all calls of that run together, and a call that would
+   pass it is refused before anything is sent (`SPEND CAP: ...`). Without
+   flags the built-in cap is $5 per call and $5 per run (`"spend"` in the
+   config, or `OPENROUTER_MAX_USD`). Never raise the cap on your own; ask.
+4. **Report actual spend.** Each call prints `COST:` and, with `--run`,
+   `RUN_SPENT: $x of $cap`. At the end of a job run `spend --run NAME` and
+   tell the user what was spent and how much credit is left.
+
+The ledger is `~/.cache/openrouter-skill/ledger.jsonl` (or
+`OPENROUTER_LEDGER`); in an ephemeral cloud session put it in a folder that
+outlives the session if totals across sessions matter.
+
+## Many images: batch at about half price
+
+OpenRouter's Batch API runs prompt-only image generation at about 50% of the
+sync price, with results within 24 hours (usually minutes). Use it whenever
+the images are not needed right now: illustration sets, icon series, course
+pictures.
+
+    batch-images prompts.jsonl --run course-art --max-usd 3 --out-dir art/
+    batch-status BATCH_ID --wait --out-dir art/
+
+- Prompt file: a JSON list, JSONL lines `{"id": "ch1-hero", "prompt": "...",
+  "aspect": "16:9", "resolution": "2K"}`, or one prompt per line. The id
+  becomes the file name.
+- Default model: `google/gemini-nano-banana-2.1` (Nano Banana 2.1). Nano
+  Banana 3 has no batch variant; the command lists the models that do.
+  Measured on 2026-12-18, Nano Banana 2.1 at 1K: $0.042 sync (1120 image
+  tokens plus about 1100 thinking tokens), $0.021 in a batch (done in about
+  25 minutes).
+- Batch is prompt-only: no `--ref` edits or reference images (use `image`).
+  Up to 100 images per batch; larger files are split automatically.
+- Image links expire 24 hours after they are ready: run `batch-status
+  --wait` soon. A manifest per batch is saved in `--out-dir`.
+- xAI image models get no batch discount. Text-to-speech batches are in
+  private preview on OpenRouter and are not supported here.
+- Google's own Gemini Batch API has the same 50% discount and also covers
+  models without an OpenRouter batch variant, but it needs a Google API key
+  and is not part of this script.
 
 ## Before the first call
 
@@ -158,10 +222,14 @@ structure the prompt, and worked examples. Read the matching one first:
 | Anything else | `raw POST /images/jobs --json body.json` (any OpenRouter endpoint; other hosts are refused) |
 | Discover | `models [image\|video\|tts\|stt\|chat\|embed] [--search NAME]`, `resolve` |
 | Cost of a generation | `cost GENERATION_ID` (TTS prints its id; the cost is posted ~20 s later) |
+| Many images, half price | `batch-images PROMPTS_FILE [--aspect 16:9] [--resolution 2K] [--out-dir DIR] [--wait]` |
+| Batch result | `batch-status BATCH_ID [--wait] [--out-dir DIR]` (downloads the images) |
+| What was spent | `spend [--run NAME] [--since 2026-12-01]` (ledger by run and model, credits left) |
 | Key for chats | `setup-key --from-file FILE` / `--template` (builds `openrouter-key.skill`) |
 
 Every generation command takes `--model`, `--out`, `--extra '{json}'` (merged
-into the request for provider-specific options), `--dry-run` and `--refresh`.
+into the request for provider-specific options), `--dry-run` (request and
+estimate, nothing sent), `--refresh`, `--run NAME` and `--max-usd N`.
 
 `--model` accepts an exact id (`openai/gpt-image-2.6-sunburst`), a family name
 from config.json (`veo`, `flux`, `gemini-tts`), `family:NAME`, or
@@ -218,8 +286,8 @@ reports it, `COST: $x`. TTS returns raw audio with no cost in it; it prints
 `GENERATION_ID:` instead (pass `--wait-cost` to wait for the cost, or run
 `cost ID` later). Show or send the saved file to the user and name the
 model used. Video jobs can take minutes; if `PENDING:` is printed, resume with
-`video-status`. Video, 4K images and long audio cost noticeably more; confirm
-before generating many of them or long clips.
+`video-status`. Video, 4K images and long audio cost noticeably more; follow
+"Spending" above before generating many of them or long clips.
 
 Music models choose their own length (`lyria-clip` about 30 s, `lyria` 60 s
 or more) and ignore a length in the prompt. For a short jingle use

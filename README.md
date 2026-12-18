@@ -35,6 +35,7 @@ Anthropic.
 | Capability | Default family (newest model wins) | Examples of other families |
 |---|---|---|
 | Images: create, edit, transparent PNG, SVG | `nano-banana` (Google) | `gpt-image`, `gpt-image-fast`, `flux`, `seedream`, `recraft-vector` |
+| Image sets at about half price (Batch API, results within 24 h) | Nano Banana 2.1 | any image model with a batch variant |
 | Video: text, first/last frame, references, edit, extend | `gemini-omni` (Google) | `veo`, `veo-fast`, `veo-lite`, `seedance`, `flux-video` |
 | Speech: voices, inline audio tags, dialogue, voice cloning | `eleven` (ElevenLabs, voice `liam`) | `gemini-tts` |
 | Transcription: languages, diarization, timestamps | `scribe` (ElevenLabs) | `gemini-transcribe`, `gpt-transcribe` |
@@ -259,19 +260,34 @@ python3 $S music "lo-fi hip hop, 80 bpm, rainy evening, instrumental"
 python3 $S chat "What is said in this clip?" --file clip.mp4 --model latest:google
 python3 $S models video --limit 10
 python3 $S resolve
+python3 $S image "test" --dry-run              # request + ESTIMATE, nothing sent
+python3 $S batch-images prompts.jsonl --run art --max-usd 3 --out-dir art/
+python3 $S batch-status BATCH_ID --wait --out-dir art/
+python3 $S spend --run art                    # what the run cost, credits left
 python3 $S raw GET /credits
 python3 $S setup-key --from-file my.env       # chats: build openrouter-key.skill
 ```
 
 Every generation command accepts `--model`, `--out`, `--dry-run` (print the
-request without spending credits), `--refresh` and `--extra '{"any": "json"}'`
+request and the estimated cost without spending credits), `--refresh`,
+`--run NAME`, `--max-usd N` and `--extra '{"any": "json"}'`
 for provider-specific options. Settings the chosen model does not support are
 dropped or moved to the nearest allowed value, with a note.
 
 ## Costs and privacy
 
-You pay OpenRouter for what you generate; the script prints `COST:` when
-OpenRouter reports it. Video and 4K or 8K images are the expensive ones.
+You pay OpenRouter for what you generate. Before sending, the script prints
+`ESTIMATE:` from the live catalog price, and it refuses any call that would
+pass the spend cap: $5 per call and $5 per `--run` by default, changed with
+`--max-usd`, `OPENROUTER_MAX_USD` or `"spend"` in your config. After the call
+it prints `COST:` and writes it to a ledger
+(`~/.cache/openrouter-skill/ledger.jsonl`, or `OPENROUTER_LEDGER`); `spend`
+sums it by run and model. Video and 4K or 8K images are the expensive ones;
+for many images use `batch-images` at about half price.
+
+If you want OpenRouter for media only, set `OPENROUTER_MEDIA_ONLY=1` (or
+`"policy": {"media_only": true}`): `chat`, `embed` and text calls through
+`raw` are refused, except for models matching `OPENROUTER_TEXT_ALLOW`.
 Prompts and files go to OpenRouter and the model provider it routes to;
 see OpenRouter's privacy settings for provider data policies. The script never
 prints your key and sends it only to the OpenRouter API (`openrouter.ai` and
