@@ -25,6 +25,9 @@ and SVG for vectorization models (`--model recraft-vector --format svg`).
 
 Pricing: output image tokens (about $30 per million). Native generation is 1K
 and 2K; 4K and 8K are upscales and cost more. Start at 1K for drafts.
+`--dry-run` prints the estimate. For many images that can wait up to a day,
+use `batch-images` (about half price; Nano Banana 2.1, prompt-only), see
+"Many images" in SKILL.md.
 
 ## Prompt structure
 

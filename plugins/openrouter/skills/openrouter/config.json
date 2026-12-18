@@ -34,6 +34,13 @@
     "transcribe": {"family": "scribe", "response_format": "json"},
     "music":      {"family": "lyria"},
     "chat":       {"model": "openrouter/auto"},
-    "embed":      {"model": "cohere/embed-5-pro"}
-  }
+    "embed":      {"model": "cohere/embed-5-pro"},
+    "batch_image": {"model": "google/gemini-nano-banana-2.1", "resolution": "1K", "aspect_ratio": "1:1"}
+  },
+
+  "_spend": "Optional hard caps in USD, off by default. Set them in your user config: a call (or a --run of many calls) whose estimate would pass the cap is refused before anything is sent. Per call: --max-usd or OPENROUTER_MAX_USD.",
+  "spend": {"max_usd_per_call": null, "max_usd_per_run": null},
+
+  "_policy": "media_only: true makes chat and embed refuse text work (Claude does it); text_allow is a regex of models still allowed, e.g. an independent fact-checker. Env: OPENROUTER_MEDIA_ONLY=1, OPENROUTER_TEXT_ALLOW.",
+  "policy": {"media_only": false, "text_allow": ""}
 }

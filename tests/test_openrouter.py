@@ -80,7 +80,7 @@ class Base(unittest.TestCase):
         API_SRV.routes.clear(); API_SRV.log.clear(); EXT_SRV.routes.clear(); EXT_SRV.log.clear()
         self.tmp = Path(tempfile.mkdtemp())
         self.api, self.ext = API_SRV.origin, EXT_SRV.origin
-        env = {k: v for k, v in os.environ.items() if not (k.startswith("OPENROUTER_") and k.endswith("_MODEL"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OPENROUTER_")}
         env.update(OPENROUTER_API_KEY=KEY)
         for p in (mock.patch.object(orr, "API", self.api + "/api/v1"),
                   mock.patch.object(orr, "CACHE_DIR", self.tmp / "cache"),
@@ -96,6 +96,9 @@ class Base(unittest.TestCase):
             try: orr.main()
             except SystemExit as e: code = e.code if isinstance(e.code, int) else 1
         return code, out.getvalue(), err.getvalue()
+
+    def ledger(self):
+        return orr.ledger_entries()
 
     def catalog(self, name, models):
         (self.tmp / "cache").mkdir(parents=True, exist_ok=True)
@@ -373,6 +376,188 @@ class TestParameters(Base):
         self.assertEqual(r["a"], "data:image/png;base64,<...>")
         self.assertEqual(r["input_audio"]["data"], "<base64...>")
         self.assertEqual(r["short"], "data:image/png;base64,AAAA")
+
+
+# ---------------------------------------------------------------- spending: estimate, cap, ledger
+
+IMG_SP = {"resolution": {"values": ["1K", "2K"]}, "aspect_ratio": {"values": ["1:1", "16:9"]}}
+TOKEN_PRICE = [{"billable": "output_image", "unit": "token", "cost_usd": 0.00003}]
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+class TestSpend(Base):
+    def setUp(self):
+        super().setUp()
+        self.catalog("image", [{"id": "acme/img-1", "supported_parameters": IMG_SP}])
+        self.catalog("chat", [{"id": "acme/img-1", "pricing": {"image_output": "0.00003"}},
+                              {"id": "acme/img-1:batch", "pricing": {"image_output": "0.000015"}}])
+        API_SRV.routes["/api/v1/images/models/acme/img-1/endpoints"] = ok({"endpoints": [{"pricing": TOKEN_PRICE}]})
+        API_SRV.routes["/api/v1/images"] = ok({"data": [{"b64_json": base64.b64encode(PNG).decode()}],
+                                               "usage": {"cost": 0.03}})
+
+    def test_estimate_on_dry_run(self):
+        code, out, err = self.cli("image", "p", "--model", "acme/img-1", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("ESTIMATE: $0.04368", err)  # 1120 tokens x $30/M x 1.3
+        self.assertEqual(API_SRV.requests("/api/v1/images"), [])
+
+    def test_cap_refuses_before_sending(self):
+        code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--max-usd", "0.01", "--out", str(self.tmp / "a"))
+        self.assertEqual(code, 1)
+        self.assertIn("SPEND CAP", err)
+        self.assertEqual(API_SRV.requests("/api/v1/images"), [])
+
+    def test_run_cap_counts_every_call_and_ledger_learns(self):
+        args = ("image", "p", "--model", "acme/img-1", "--run", "r1", "--max-usd", "0.05")
+        code, out, err = self.cli(*args, "--out", str(self.tmp / "a"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("COST: $0.03", out)
+        self.assertEqual([e["cost"] for e in self.ledger()], [0.03])
+        self.assertAlmostEqual(orr.estimate_image(orr.Http(KEY), "acme/img-1", "1K"), 0.03)  # observed cost wins
+        code, _, err = self.cli(*args, "--out", str(self.tmp / "b"))
+        self.assertEqual(code, 1)
+        self.assertIn("run 'r1' has spent $0.03", err)
+        self.assertEqual(len(API_SRV.requests("/api/v1/images")), 1)
+        code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--run", "other", "--max-usd", "0.05",
+                                "--out", str(self.tmp / "c"))
+        self.assertEqual(code, 0, err)  # another run has its own budget
+
+    def test_no_cap_by_default_and_cap_from_user_config(self):
+        self.assertIsNone(orr.load_config()["spend"]["max_usd_per_call"])
+        code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--dry-run")
+        self.assertNotIn("CAP", err)
+        cfg = self.tmp / "user.json"; cfg.write_text('{"spend": {"max_usd_per_call": 0.01}}')
+        with mock.patch.object(orr, "user_config_paths", lambda: [cfg]):
+            code, _, err = self.cli("image", "p", "--model", "acme/img-1", "--out", str(self.tmp / "a"))
+        self.assertEqual(code, 1)
+        self.assertIn("SPEND CAP", err)
+
+    def test_video_estimate_from_skus(self):
+        rec = {"pricing_skus": {"duration_seconds_with_audio": "0.10", "duration_seconds_with_audio_4k": "0.30",
+                                "duration_seconds_without_audio": "0.08", "duration_seconds_with_audio_720p": "0.05",
+                                "input_video_seconds_720p": "9"}}
+        self.assertAlmostEqual(orr.estimate_video(rec, 8, "1080p", True), 0.8)
+        self.assertAlmostEqual(orr.estimate_video(rec, 8, "720p", True), 0.4)
+        self.assertAlmostEqual(orr.estimate_video(rec, 4, "4K", True), 1.2)
+        self.assertAlmostEqual(orr.estimate_video(rec, 10, "1080p", False), 0.8)
+        self.assertAlmostEqual(orr.estimate_video({"pricing_skus": {"cents_per_second_output": "12",
+                                                   "minimum_cents_per_generation": "56"}}, 2), 0.56)
+        self.assertIsNone(orr.estimate_video({"pricing_skus": {"video_tokens": "0.00001"}}, 8))
+
+    def test_per_image_prices(self):
+        API_SRV.routes["/api/v1/images/models/acme/flux/endpoints"] = ok({"endpoints": [{"pricing": [
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.01, "variant": "low_1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.03, "variant": "low_2k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.05, "variant": "high_2k"}]}]})
+        h = orr.Http(KEY)
+        self.assertAlmostEqual(orr.estimate_image(h, "acme/flux", "2K"), 0.05)
+        self.assertAlmostEqual(orr.estimate_image(h, "acme/flux", "2K", "low", n=2), 0.06)
+        self.assertIsNone(orr.estimate_image(h, "acme/unpriced", "1K"))
+
+    def test_tts_cost_is_settled_not_counted_twice(self):
+        self.catalog("tts", [{"id": "acme/tts", "output_modalities": [{"supported_parameters": {}}]}])
+        API_SRV.routes["/api/v1/audio/speech"] = ok(MP3, headers={"X-Generation-Id": "gen-9"})
+        API_SRV.routes["/api/v1/generation"] = ok({"data": {"total_cost": 0.2}})
+        code, out, err = self.cli("tts", "hi", "--model", "acme/tts", "--out", str(self.tmp / "s.mp3"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(e["generation_id"], e["cost"]) for e in self.ledger()], [("gen-9", None)])
+        self.cli("cost", "gen-9", "--max-wait", "0"); self.cli("cost", "gen-9", "--max-wait", "0")
+        self.assertEqual([(e["generation_id"], e["cost"]) for e in self.ledger()], [("gen-9", 0.2)])
+
+
+class TestBatch(Base):
+    def setUp(self):
+        super().setUp()
+        self.catalog("image", [{"id": "acme/img-1", "supported_parameters": IMG_SP}, {"id": "acme/img-3"}])
+        self.catalog("chat", [{"id": "acme/img-1", "pricing": {"image_output": "0.00003"}},
+                              {"id": "acme/img-1:batch", "pricing": {"image_output": "0.000015"}},
+                              {"id": "acme/img-3"}])
+        API_SRV.routes["/api/v1/images/models/acme/img-1/endpoints"] = ok({"endpoints": [{"pricing": TOKEN_PRICE}]})
+        self.prompts = self.tmp / "p.txt"
+        self.prompts.write_text('a red cube\n# comment\n{"id": "blue", "prompt": "a blue sphere", "aspect": "16:9"}\n')
+
+    def test_submit_estimates_at_batch_price_and_records(self):
+        API_SRV.routes["/api/v1/batches"] = ok({"id": "batch-1", "status": "validating", "provider": "Google AI Studio"}, 202)
+        code, out, err = self.cli("batch-images", str(self.prompts), "--model", "acme/img-1", "--out-dir", str(self.tmp))
+        self.assertEqual(code, 0, err)
+        self.assertIn("ESTIMATE: $0.04368 for 2 image(s) at batch price", err)
+        self.assertIn("BATCH_ID: batch-1", out)
+        sent = API_SRV.requests("/api/v1/batches")[0]["body"]
+        body = json.loads(sent)
+        self.assertEqual(list(body)[:2], ["endpoint", "model"])  # requests must come last
+        self.assertLess(sent.index(b'"model"'), sent.index(b'"requests"'))
+        self.assertEqual(body["endpoint"], "/v1/images/generations")
+        self.assertEqual([r["custom_id"] for r in body["requests"]], ["img-0001", "blue"])
+        self.assertEqual(body["requests"][1]["body"]["aspect_ratio"], "16:9")
+        self.assertEqual(self.ledger()[0]["batch_id"], "batch-1")
+        self.assertTrue((self.tmp / "batch-1.manifest.json").is_file())
+
+    def test_chunks_of_100(self):
+        self.prompts.write_text("\n".join(f"p{i}" for i in range(150)))
+        API_SRV.routes["/api/v1/batches"] = ok({"id": "b"}, 202)
+        code, out, err = self.cli("batch-images", str(self.prompts), "--model", "acme/img-1", "--out-dir", str(self.tmp))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([len(json.loads(r["body"])["requests"]) for r in API_SRV.requests("/api/v1/batches")], [100, 50])
+
+    def test_model_without_batch_variant_is_refused(self):
+        code, _, err = self.cli("batch-images", str(self.prompts), "--model", "acme/img-3")
+        self.assertEqual(code, 1)
+        self.assertIn("no batch variant", err)
+        self.assertIn("acme/img-1", err)
+
+    def test_cap_refuses_batch(self):
+        code, _, err = self.cli("batch-images", str(self.prompts), "--model", "acme/img-1", "--max-usd", "0.02")
+        self.assertEqual(code, 1)
+        self.assertIn("SPEND CAP", err)
+        self.assertEqual(API_SRV.requests("/api/v1/batches"), [])
+
+    def test_status_downloads_images_and_settles_cost(self):
+        orr.ledger_add({"run": None, "batch_id": "batch-2", "cost": None, "estimate": 0.04})
+        API_SRV.routes["/api/v1/batches/batch-2"] = ok({"id": "batch-2", "status": "completed", "model": "acme/img-1",
+            "request_counts": {"total": 2, "completed": 1, "failed": 1}, "usage": {"cost": 0.017},
+            "results": [{"custom_id": "cube", "response": {"status_code": 200, "body": {"data": [
+                            {"url": self.api + "/api/v1/batches/media/x", "media_type": "image/png"}]}}},
+                        {"custom_id": "bad", "error": {"message": "blocked"}}]})
+        API_SRV.routes["/api/v1/batches/media/x"] = ok(PNG)
+        code, out, err = self.cli("batch-status", "batch-2", "--out-dir", str(self.tmp / "o"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.tmp / "o" / "cube.png").read_bytes(), PNG)
+        self.assertIn("FAILED: bad", err)
+        self.assertIn("COST: $0.017", out)
+        self.assertEqual([e["cost"] for e in self.ledger()], [0.017])
+
+    def test_status_pending(self):
+        API_SRV.routes["/api/v1/batches/batch-3"] = ok({"id": "batch-3", "status": "in_progress", "request_counts": {}})
+        code, out, _ = self.cli("batch-status", "batch-3")
+        self.assertEqual(code, 0)
+        self.assertIn("PENDING: batch-3", out)
+
+
+class TestMediaOnly(Base):
+    def setUp(self):
+        super().setUp()
+        API_SRV.routes["/api/v1/chat/completions"] = ok({"choices": [{"message": {"content": "hi"}}]})
+
+    def test_off_by_default(self):
+        code, out, err = self.cli("chat", "q", "--model", "acme/llm")
+        self.assertEqual(code, 0, err)
+
+    def test_refuses_text_work(self):
+        os.environ["OPENROUTER_MEDIA_ONLY"] = "1"
+        for args in (("chat", "q", "--model", "acme/llm"), ("embed", "--text", "x", "--model", "acme/emb"),
+                     ("raw", "POST", "/chat/completions", "--json", '{"model": "acme/llm"}')):
+            code, _, err = self.cli(*args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("media-only mode", err)
+        self.assertEqual(API_SRV.log, [])
+
+    def test_allow_list_and_media_input(self):
+        os.environ.update(OPENROUTER_MEDIA_ONLY="1", OPENROUTER_TEXT_ALLOW="^google/gemini")
+        code, _, err = self.cli("chat", "check this", "--model", "google/gemini-3-flash")
+        self.assertEqual(code, 0, err)
+        clip = self.tmp / "clip.mp3"; clip.write_bytes(MP3)
+        code, _, err = self.cli("chat", "what is said", "--model", "acme/llm", "--file", str(clip))
+        self.assertEqual(code, 0, err)  # listening to audio is media work
 
 
 if __name__ == "__main__":

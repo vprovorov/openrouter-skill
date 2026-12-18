@@ -33,13 +33,19 @@ Preferences (first hit wins, per setting):
 User config file: $OPENROUTER_SKILL_CONFIG, ~/.config/openrouter-skill/config.json,
 or ./openrouter.config.json. It only needs the keys you want to change.
 
+Spending: every paid command prints an ESTIMATE before it sends (where the
+catalog has a price) and is refused when it would pass the spend cap
+(--max-usd, OPENROUTER_MAX_USD, or "spend" in the config). With --run NAME
+(or OPENROUTER_RUN) the cap covers every call of that run together. Actual
+costs go to a ledger (~/.cache/openrouter-skill/ledger.jsonl); see `spend`.
+
 Run `openrouter.py --help` or `openrouter.py <command> --help`.
 """
 import argparse, base64, json, mimetypes, os, re, shutil, struct, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 API = os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai").rstrip("/") + "/api/v1"
 HERE = Path(__file__).resolve().parent
 SKILL_DIR = HERE.parent
@@ -54,7 +60,7 @@ CATALOGS = {
     "embed": "/embeddings/models",
 }
 TASK_CATALOG = {"image": "image", "video": "video", "tts": "tts", "transcribe": "stt",
-                "music": "chat", "chat": "chat", "embed": "embed"}
+                "music": "chat", "chat": "chat", "embed": "embed", "batch_image": "image"}
 APP_HEADERS = {"HTTP-Referer": "https://github.com/topics/claude-skills", "X-Title": "openrouter-skill"}
 
 
@@ -306,6 +312,218 @@ def model_record(http, cat, model_id):
     return None
 
 
+# ---------------------------------------------------------------- spending: estimate, cap, ledger
+
+def ledger_path():
+    return Path(os.environ.get("OPENROUTER_LEDGER") or (CACHE_DIR / "ledger.jsonl"))
+
+# Output tokens per image for token-priced image models (Google publishes 1120 for a 1K image;
+# 2K and 4K follow Gemini image models' published counts). The model also bills its thinking
+# tokens, so estimates add TOKEN_OVERHEAD (measured: Nano Banana 2.1 at 1K, 1120 image tokens
+# plus about 1100 thinking tokens, $0.042). Once the ledger has a real cost for a model and
+# resolution, that is used instead.
+IMAGE_TOKENS = {"0.5K": 560, "512": 560, "1K": 1120, "2K": 1680, "4K": 2520, "8K": 5040}
+TOKEN_OVERHEAD = 1.3
+
+class Spend:
+    """Per-invocation spend state: the cap, the run it counts against, and what was recorded."""
+    def __init__(self):
+        self.cmd = self.model = self.run = self.cap = self.est = self.res = None
+        self.batch_id = None; self.recorded = False
+
+    def setup(self, a, cfg):
+        s = cfg.get("spend") or {}
+        self.cmd = a.cmd
+        self.run = getattr(a, "run", None) or os.environ.get("OPENROUTER_RUN") or None
+        cap = getattr(a, "max_usd", None)
+        if cap is None and os.environ.get("OPENROUTER_MAX_USD"):
+            try: cap = float(os.environ["OPENROUTER_MAX_USD"])
+            except ValueError: die("OPENROUTER_MAX_USD must be a number of dollars, e.g. 2")
+        if cap is None: cap = s.get("max_usd_per_run" if self.run else "max_usd_per_call")
+        self.cap = float(cap) if cap not in (None, "") else None
+
+SPEND = Spend()
+
+def ledger_entries():
+    try: lines = ledger_path().read_text(encoding="utf-8").splitlines()
+    except OSError: return []
+    out = []
+    for l in lines:
+        try: out.append(json.loads(l))
+        except ValueError: pass
+    return out
+
+def _ledger_write(entries):
+    try:
+        ledger_path().parent.mkdir(parents=True, exist_ok=True)
+        ledger_path().write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+    except OSError as e: note(f"NOTE: could not write the cost ledger {ledger_path()}: {e}")
+
+def ledger_add(entry):
+    try:
+        ledger_path().parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path().open("a", encoding="utf-8") as f: f.write(json.dumps(entry) + "\n")
+    except OSError as e: note(f"NOTE: could not write the cost ledger {ledger_path()}: {e}")
+
+def ledger_settle(key, value, cost):
+    """Fill in the real cost of a pending entry (TTS generation id, video job, batch id).
+    True when the ledger already knows this id, settled or not, so it is never counted twice."""
+    es = ledger_entries(); found = changed = False
+    for e in es:
+        if e.get(key) != value: continue
+        found = True
+        if e.get("cost") is None and cost is not None: e["cost"] = cost; changed = True
+    if changed: _ledger_write(es)
+    return found
+
+def run_spent(run, entries=None):
+    """Money a run has spent or committed: real costs, plus estimates for calls whose cost is not posted yet."""
+    tot = 0.0
+    for e in entries if entries is not None else ledger_entries():
+        if e.get("run") != run: continue
+        v = e.get("cost") if e.get("cost") is not None else e.get("estimate")
+        try: tot += float(v or 0)
+        except (TypeError, ValueError): pass
+    return tot
+
+def spend_record(cost=None, ref=None, units=1, estimate=None):
+    """Write one call to the ledger. ref = (field, id), e.g. ("generation_id", gid): a later
+    lookup of that id fills in the cost of the same entry instead of adding a second one."""
+    if ref and ledger_settle(ref[0], ref[1], cost): return _cap_warning()
+    e = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "run": SPEND.run, "cmd": SPEND.cmd,
+         "model": SPEND.model, "res": SPEND.res, "units": units, "cost": cost,
+         "estimate": SPEND.est if estimate is None else estimate}
+    if ref: e[ref[0]] = ref[1]
+    ledger_add(e)
+    SPEND.recorded = True
+    _cap_warning()
+
+def _cap_warning():
+    if SPEND.run and SPEND.cap is not None:
+        spent = run_spent(SPEND.run)
+        print(f"RUN_SPENT: {_usd(spent)} of {_usd(SPEND.cap)} (run '{SPEND.run}')", file=sys.stderr)
+        if spent >= SPEND.cap: note(f"WARNING: run '{SPEND.run}' reached its cap; further paid calls in it are refused.")
+
+def guard(a, model, est, what="", res=None):
+    """Print the estimate and refuse a call that would pass the cap. Call before sending."""
+    SPEND.model, SPEND.est, SPEND.res = model, est, res
+    note(f"ESTIMATE: {_usd(est)}{' ' + what if what else ''} (rough; the real cost is printed after the call)" if est is not None
+         else f"ESTIMATE: unknown for {model} (no usable price in the catalog)")
+    cap = SPEND.cap
+    if cap is None: return
+    spent = run_spent(SPEND.run) if SPEND.run else 0.0
+    scope = f"run '{SPEND.run}' has spent {_usd(spent)}; " if SPEND.run else ""
+    why = None
+    if SPEND.run and spent >= cap: why = f"{scope}its cap is {_usd(cap)}"
+    elif est is not None and spent + est > cap: why = f"{scope}this call is estimated at {_usd(est)}; the cap is {_usd(cap)}"
+    if not why:
+        if est is None: note(f"NOTE: no estimate, so the cap ({_usd(cap)}) is checked only against what the run already spent.")
+        return
+    if a.dry_run: return note(f"CAP: would be refused ({why}).")
+    die(f"SPEND CAP: {why}. Nothing was sent. Make the job smaller, or ask the user to approve a higher cap "
+        "and rerun with --max-usd.")
+
+def _cached_json(http, name, path, refresh=False):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    f = CACHE_DIR / name
+    if not refresh and f.is_file() and time.time() - f.stat().st_mtime < CATALOG_TTL:
+        try: return json.loads(f.read_text())
+        except ValueError: pass
+    try:  # quiet: a missing price must not print an error, the estimate is just unknown
+        req = urllib.request.Request(API + path, headers=http.headers(auth=False))
+        data = json.loads(http.opener.open(req, timeout=60).read())
+    except (urllib.error.URLError, ValueError, OSError): return {}
+    try: f.write_text(json.dumps(data))
+    except OSError: pass
+    return data
+
+def _image_prices(http, model):
+    """Output-image price entries of a model's first endpoint: [{unit, cost_usd, variant}]."""
+    d = _cached_json(http, "endpoints_" + re.sub(r"[^A-Za-z0-9_.-]", "_", model) + ".json",
+                     f"/images/models/{model}/endpoints")
+    for ep in d.get("endpoints") or []:
+        outs = [p for p in ep.get("pricing") or [] if p.get("billable") == "output_image"]
+        if outs: return outs
+    return []
+
+def _observed_image_cost(model, res, batch):
+    """Highest of the last five real per-image costs for this model, resolution and mode."""
+    cmd = "batch-images" if batch else "image"
+    seen = [float(e["cost"]) / max(1, int(e.get("units") or 1)) for e in ledger_entries()
+            if e.get("cmd") == cmd and e.get("model") == model and e.get("res") == res and e.get("cost") is not None]
+    return max(seen[-5:]) if seen else None
+
+def batch_variant(http, model):
+    """The ':batch' catalog record of a model, or None when it has no batch variant."""
+    for m in catalog(http, "chat"):
+        if m["id"] == model + ":batch": return m
+    return None
+
+def _batch_factor(http, model):
+    b = batch_variant(http, model)
+    if not b: return None
+    base = next((m for m in catalog(http, "chat") if m["id"] == model), None)
+    try: return float(b["pricing"]["image_output"]) / float(base["pricing"]["image_output"])
+    except (TypeError, KeyError, ValueError, ZeroDivisionError): return 0.5
+
+def estimate_image(http, model, res=None, quality=None, n=1, batch=False):
+    seen = _observed_image_cost(model, res, batch)
+    if seen is not None: return seen * n
+    prices = _image_prices(http, model)
+    if not prices: return None
+    per = None
+    if all(p.get("unit") == "image" for p in prices):
+        key = (res or "1K").lower()
+        cands = [p for p in prices if key in (p.get("variant") or "").lower()] or \
+                [p for p in prices if not p.get("variant")] or prices
+        if quality: cands = [p for p in cands if (p.get("variant") or "").lower().startswith(quality.lower())] or cands
+        per = max(float(p["cost_usd"]) for p in cands)
+    else:
+        tok = next((p for p in prices if p.get("unit") == "token"), None)
+        if tok: per = float(tok["cost_usd"]) * IMAGE_TOKENS.get((res or "1K").upper(), 1120) * TOKEN_OVERHEAD
+    if per is None: return None
+    if batch: per *= _batch_factor(http, model) or 1
+    return per * n
+
+def estimate_video(rec, duration, resolution=None, audio=None):
+    """Per-second price from the video catalog's pricing_skus times the duration; None when priced otherwise."""
+    if not duration: return None
+    per_sec, minimum = {}, 0.0
+    for k, v in (rec.get("pricing_skus") or {}).items():
+        kl = k.lower()
+        try: val = float(v)
+        except (TypeError, ValueError): continue
+        if "cents" in kl: val /= 100
+        if "minimum" in kl: minimum = max(minimum, val); continue
+        if "second" not in kl or any(w in kl for w in ("input", "continuation", "image", "token", "megapixel", "long_")): continue
+        per_sec[kl] = val
+    if not per_sec: return None
+    res = (resolution or "").lower()
+    rx = re.compile(r"(^|_)\d+(\.\d+)?(p|k)(_|$)")
+    cand = {k: v for k, v in per_sec.items() if res and re.search(r"(^|_)" + re.escape(res) + r"(_|$)", k)} or \
+           {k: v for k, v in per_sec.items() if not rx.search(k)} or per_sec
+    if audio is not None:
+        want = "with_audio" if audio else "without_audio"
+        cand = {k: v for k, v in cand.items() if want in k} or cand
+    return max(max(cand.values()) * duration, minimum)
+
+
+def media_only(cfg):
+    env = os.environ.get("OPENROUTER_MEDIA_ONLY")
+    if env is not None: return env.strip().lower() not in ("", "0", "false", "no")
+    return bool((cfg.get("policy") or {}).get("media_only"))
+
+def text_policy(cfg, model, what):
+    """In media-only mode, text work (chat, embeddings) goes to Claude, not OpenRouter, except for models
+    the user allowed (policy.text_allow / OPENROUTER_TEXT_ALLOW, a regex, e.g. an independent fact-checker)."""
+    if not media_only(cfg): return
+    allow = os.environ.get("OPENROUTER_TEXT_ALLOW") or (cfg.get("policy") or {}).get("text_allow") or ""
+    if allow and re.search(allow, model): return
+    die(f"media-only mode: {what} with {model} is text work, which Claude does itself here. "
+        "OpenRouter is set for images, video, speech, transcription and music only "
+        "(policy.media_only / OPENROUTER_MEDIA_ONLY). Allowed text models: " + (allow or "none"))
+
+
 # ---------------------------------------------------------------- file helpers
 
 AUDIO_EXT = {".mp3": "mp3", ".wav": "wav", ".flac": "flac", ".m4a": "m4a", ".ogg": "ogg", ".webm": "webm",
@@ -411,6 +629,9 @@ def cmd_image(http, cfg, a):
         die(f"{model} is an edit model and needs at least one --ref image")
     if a.markup: body["markup"] = {"type": "image_url", "image_url": {"url": to_data_url(a.markup)}}
     body = merge_extra(body, a.extra)
+    n = body.get("n") or 1
+    guard(a, model, estimate_image(http, model, body.get("resolution"), body.get("quality"), n),
+          f"for {n} image(s)", res=body.get("resolution"))
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Generating image with {model} ...")
     res = http.json("POST", "/images", body, timeout=900)
@@ -425,7 +646,7 @@ def cmd_image(http, cfg, a):
         extra = f" layer={it['layer'].get('name')}" if it.get("layer") else ""
         print(f"SAVED: {p} ({len(raw)} bytes){extra}")
     print(f"MODEL_USED: {model}")
-    _print_usage(res)
+    _print_usage(res, units=len(items))
 
 def cmd_video(http, cfg, a):
     t = cfg["tasks"].get("video", {})
@@ -460,10 +681,13 @@ def cmd_video(http, cfg, a):
     if a.previous_job: body["previous_job_id"] = a.previous_job
     if a.task: body["task"] = a.task
     body = merge_extra(body, a.extra)
+    guard(a, model, estimate_video(rec, body.get("duration"), body.get("resolution"), body.get("generate_audio")),
+          f"for {body.get('duration') or '?'}s at {body.get('resolution') or 'default resolution'}", res=body.get("resolution"))
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Submitting video job to {model} ...")
     job = http.json("POST", "/videos", body, timeout=300)
     print(f"JOB_ID: {job.get('id')}")
+    if job.get("id"): spend_record(None, ("job_id", job["id"]))
     _wait_video(http, job, a)
     print(f"MODEL_USED: {model}")
 
@@ -496,7 +720,7 @@ def _wait_video(http, job, a):
         if raw is None: die("could not download the video")
         p = out_path(a.out, "video", sniff_ext(raw, ".mp4"), i, n); p.write_bytes(raw)
         print(f"SAVED: {p} ({len(raw)} bytes)")
-    _print_usage(job)
+    _print_usage(job, ref=("job_id", job.get("id")) if job.get("id") else None)
 
 LANGUAGE_OPTION = {  # provider slug -> provider.options field that sets the spoken language
     "elevenlabs": "language_code", "xai": "language", "speechify": "language",
@@ -570,6 +794,7 @@ def cmd_tts(http, cfg, a):
         if voice and not turns: b["voice"] = voice
         elif voice and turns: b["voice"] = voice  # default for turns without their own voice
         bodies = [merge_extra(b, a.extra)]
+    guard(a, model, None)
     if a.dry_run:
         for b in bodies: print(json.dumps(_redact(b), indent=2, ensure_ascii=False))
         return
@@ -599,6 +824,7 @@ def cmd_tts(http, cfg, a):
     if len(gids) <= 1: return _print_generation(http, a)
     for gid in gids:  # one generation per dialogue turn
         print(f"GENERATION_ID: {gid}")
+        spend_record(None, ("generation_id", gid))
         if getattr(a, "wait_cost", False): _lookup_cost(http, gid, 90)
     if not getattr(a, "wait_cost", False): note("Costs appear after ~20 s: openrouter.py cost <id> for each id above")
 
@@ -656,6 +882,7 @@ def cmd_transcribe(http, cfg, a):
     if a.timestamps: body["timestamp_granularities"] = ["segment", "word"]
     if a.keyterms: body["keyterms"] = a.keyterms
     body = merge_extra(body, a.extra)
+    guard(a, model, None)
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Transcribing with {model} ...")
     res = http.json("POST", "/audio/transcriptions", body, timeout=1800)
@@ -674,6 +901,7 @@ def cmd_music(http, cfg, a):
     if a.audio_format: body["audio"] = {"format": a.audio_format}
     if a.seed is not None: body["seed"] = a.seed
     body = merge_extra(body, a.extra)
+    guard(a, model, None)
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     note(f"Generating music with {model} (can take a minute) ...")
     resp = http.request("POST", "/chat/completions", body, stream=True, timeout=1200)
@@ -724,6 +952,8 @@ def _trim_audio(p, seconds):
 
 def cmd_chat(http, cfg, a):
     model = resolve_model(http, cfg, "chat", a.model, a.refresh)
+    if not any(kind_of(f) in ("audio", "video") for f in a.file or []):  # listening to media is not text work
+        text_policy(cfg, model, "chat")
     content = [{"type": "text", "text": a.prompt}]
     for f in a.file or []:
         k = kind_of(f)
@@ -737,6 +967,7 @@ def cmd_chat(http, cfg, a):
     if a.max_tokens: body["max_tokens"] = a.max_tokens
     if a.json_mode: body["response_format"] = {"type": "json_object"}
     body = merge_extra(body, a.extra)
+    guard(a, model, None)
     if a.dry_run: return print(json.dumps(_redact(body), indent=2))
     res = http.json("POST", "/chat/completions", body, timeout=900)
     msg = (res.get("choices") or [{}])[0].get("message", {})
@@ -754,10 +985,12 @@ def cmd_chat(http, cfg, a):
 
 def cmd_embed(http, cfg, a):
     model = resolve_model(http, cfg, "embed", a.model, a.refresh)
+    text_policy(cfg, model, "embeddings")
     texts = list(a.text or [])
     if a.text_file: texts += [l for l in Path(a.text_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     if not texts: die("give --text or --text-file")
     body = merge_extra({"model": model, "input": texts}, a.extra)
+    guard(a, model, None)
     if a.dry_run: return print(json.dumps(body, indent=2)[:2000])
     res = http.json("POST", "/embeddings", body)
     p = out_path(a.out, "embeddings", ".json"); p.write_text(json.dumps(res))
@@ -776,6 +1009,11 @@ def cmd_raw(http, cfg, a):
         url = a.path
     else:
         url = "/" + a.path.lstrip("/").removeprefix("api/v1/")
+    path = urlsplit(url).path
+    if a.method.upper() == "POST" and isinstance(body, dict) and re.search(r"/(chat/completions|responses|messages|embeddings|batches)$", path):
+        ep = body.get("endpoint", path)
+        if path.endswith("/batches") and not re.search(r"(chat/completions|responses|messages|embeddings)$", ep): pass
+        else: text_policy(cfg, str(body.get("model") or "?"), f"raw {path}")
     raw = http.request(a.method.upper(), url, body, timeout=1800)
     if a.out: p = out_path(a.out, "response", sniff_ext(raw, ".json")); p.write_bytes(raw); print(f"SAVED: {p}")
     else:
@@ -845,9 +1083,10 @@ def _redact(body):
     s = re.sub(r'"data": "[A-Za-z0-9+/=]{200,}"', '"data": "<base64...>"', s)
     return json.loads(s)
 
-def _print_usage(res, file=None):
+def _print_usage(res, file=None, units=1, ref=None):
     u = res.get("usage") or {}
     if u.get("cost") is not None: print(f"COST: {_usd(u['cost'])}", file=file or sys.stdout)
+    spend_record(u.get("cost"), ref, units)
 
 def _usd(v):
     try: v = float(v)
@@ -860,6 +1099,7 @@ def _print_generation(http, a):
     gid = http.last_headers.get("X-Generation-Id") if http.last_headers else None
     if not gid: return
     print(f"GENERATION_ID: {gid}")
+    spend_record(None, ("generation_id", gid))
     if getattr(a, "wait_cost", False): _lookup_cost(http, gid, 90)
     else: note(f"Cost appears after ~20 s: openrouter.py cost {gid}")
 
@@ -870,7 +1110,9 @@ def _lookup_cost(http, gid, max_wait):
         try:
             d = json.loads(http.opener.open(req, timeout=30).read()).get("data", {})
             cost = d.get("total_cost", d.get("usage"))
-            if cost is not None: return print(f"COST: {_usd(cost)}")
+            if cost is not None:
+                print(f"COST: {_usd(cost)}")
+                return spend_record(float(cost), ("generation_id", gid))
         except urllib.error.HTTPError as e:
             if e.code != 404: return note(f"cost lookup failed: HTTP {e.code}")
         except (urllib.error.URLError, ValueError) as e:
@@ -880,6 +1122,165 @@ def _lookup_cost(http, gid, max_wait):
 
 def cmd_cost(http, cfg, a):
     _lookup_cost(http, a.generation_id, a.max_wait)
+
+# ---------------------------------------------------------------- batch (about half price, results within 24 h)
+
+BATCH_FINAL = ("completed", "failed", "expired", "cancelled")
+
+def _read_prompts(path):
+    """Prompts for batch-images: a JSON list, JSONL ({"id","prompt","aspect","resolution","extra"}),
+    or plain text with one prompt per line."""
+    text = Path(path).read_text(encoding="utf-8")
+    items = []
+    try:
+        data = json.loads(text)
+        items = data if isinstance(data, list) else [data]
+    except ValueError:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"): continue
+            if line.startswith("{"):
+                try: items.append(json.loads(line)); continue
+                except ValueError: die(f"bad JSON line in {path}: {line[:120]}")
+            items.append(line)
+    out = []
+    for i, it in enumerate(items):
+        if isinstance(it, str): it = {"prompt": it}
+        if not isinstance(it, dict) or not it.get("prompt"): die(f"item {i + 1} in {path} has no prompt")
+        it = dict(it); it.setdefault("id", f"img-{i + 1:04d}")
+        it["id"] = re.sub(r"[^A-Za-z0-9_.-]", "_", str(it["id"]))[:64]
+        out.append(it)
+    ids = [it["id"] for it in out]
+    if len(set(ids)) != len(ids): die("ids in the prompt file must be unique")
+    if not out: die(f"no prompts in {path}")
+    return out
+
+def cmd_batch_images(http, cfg, a):
+    t = cfg["tasks"].get("batch_image", {})
+    model = resolve_model(http, cfg, "batch_image", a.model, a.refresh)
+    if not batch_variant(http, model):
+        batched = {m["id"][:-6] for m in catalog(http, "chat") if m["id"].endswith(":batch")}
+        ok = sorted(m["id"] for m in catalog(http, "image") if m["id"] in batched)
+        die(f"{model} has no batch variant on OpenRouter, so it cannot run in a batch. "
+            f"Batch image models now: {', '.join(ok) or 'none'}. Or generate one by one with `image`.")
+    items = _read_prompts(a.file)
+    rec = model_record(http, "image", model) or {}
+    sp = rec.get("supported_parameters", {}) or {}
+    allowed = lambda k: (sp.get(k) or {}).get("values")
+    reqs, est, unknown = [], 0.0, False
+    for it in items:
+        body = {"prompt": it["prompt"]}
+        for k, v in (("resolution", it.get("resolution") or a.resolution or t.get("resolution")),
+                     ("aspect_ratio", it.get("aspect") or it.get("aspect_ratio") or a.aspect or t.get("aspect_ratio"))):
+            if v is None or (sp and k not in sp): continue
+            v = pick(v, allowed(k), k, model)
+            if v is not None: body[k] = v
+        if it.get("extra"): body = merge_extra(body, json.dumps(it["extra"]))
+        if a.extra: body = merge_extra(body, a.extra)
+        e = estimate_image(http, model, body.get("resolution"), None, 1, batch=True)
+        if e is None: unknown = True
+        else: est += e
+        reqs.append({"custom_id": it["id"], "body": body})
+    chunks = [reqs[i:i + a.chunk] for i in range(0, len(reqs), a.chunk)]
+    res0 = reqs[0]["body"].get("resolution")
+    guard(a, model, None if unknown else est,
+          f"for {len(reqs)} image(s) at batch price in {len(chunks)} batch(es)", res=res0)
+    if a.dry_run:
+        first = {"endpoint": "/v1/images/generations", "model": model, "requests": chunks[0][:3]}
+        return print(json.dumps(first, indent=2, ensure_ascii=False) + f"\n... {len(reqs)} requests in {len(chunks)} batch(es)")
+    out_dir = Path(a.out_dir or "."); out_dir.mkdir(parents=True, exist_ok=True)
+    ids = []
+    for ch in chunks:
+        body = {"endpoint": "/v1/images/generations", "model": model}
+        if a.provider: body["provider"] = {"only": [a.provider]}
+        body["requests"] = ch  # must come after endpoint and model: OpenRouter streams the body
+        b = http.json("POST", "/batches", body, timeout=300)
+        ids.append(b["id"])
+        print(f"BATCH_ID: {b['id']} ({len(ch)} images, provider {b.get('provider') or '?'})")
+        ch_est = None if unknown else est * len(ch) / len(reqs)
+        spend_record(None, ("batch_id", b["id"]), units=len(ch), estimate=ch_est)
+        (out_dir / f"{b['id']}.manifest.json").write_text(json.dumps(
+            {"batch_id": b["id"], "model": model, "requests": ch}, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"MODEL_USED: {model}")
+    print("NEXT: results come within 24 h (often minutes). Image links expire 24 h after they are ready, so fetch soon:")
+    for i in ids: print(f"  openrouter.py batch-status {i} --wait --out-dir {out_dir}")
+    if a.wait:
+        for i in ids: _batch_collect(http, i, a)
+
+def cmd_batch_status(http, cfg, a):
+    _batch_collect(http, a.batch_id, a)
+
+def _batch_collect(http, bid, a):
+    start = time.time(); last = None
+    while True:
+        b = http.json("GET", f"/batches/{bid}", timeout=120)
+        rc = b.get("request_counts") or {}
+        line = f"{b.get('status')} {rc.get('completed', 0)}/{rc.get('total', '?')} done, {rc.get('failed', 0)} failed"
+        if line != last: note(f"  {bid}: {line}"); last = line
+        if b.get("status") in BATCH_FINAL and (b.get("status") != "completed" or b.get("results") is not None): break
+        if not getattr(a, "wait", False) or time.time() - start > a.max_wait:
+            print(f"PENDING: {bid} is {b.get('status')}. Resume with: openrouter.py batch-status {bid} --wait --out-dir {a.out_dir or '.'}")
+            return
+        time.sleep(a.poll)
+    print(f"STATUS: {b['status']} ({line})")
+    if b.get("error"): note(f"batch error: {b['error']}")
+    results = b.get("results")
+    if results is None and b["status"] in ("completed", "cancelled"):
+        try: results = (http.json("GET", f"/batches/{bid}/results", timeout=300) or {}).get("data")
+        except SystemExit: results = None
+    out_dir = Path(a.out_dir or "."); out_dir.mkdir(parents=True, exist_ok=True)
+    saved = failed = 0
+    for r in results or []:
+        cid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(r.get("custom_id") or "item"))
+        resp = r.get("response") or {}
+        if r.get("error") or int(resp.get("status_code") or 200) >= 300:
+            failed += 1; note(f"FAILED: {cid}: {json.dumps(r.get('error') or resp.get('body'))[:300]}"); continue
+        body = resp.get("body") or {}
+        imgs = [d for d in body.get("data") or [] if d.get("url") or d.get("b64_json")]
+        if imgs:
+            for j, d in enumerate(imgs):
+                raw = base64.b64decode(d["b64_json"]) if d.get("b64_json") else http.request("GET", d["url"], timeout=300)
+                ext = EXT_FOR_MIME.get(d.get("media_type", ""), sniff_ext(raw, ".png"))
+                f = out_dir / (cid + (f"_{j + 1}" if len(imgs) > 1 else "") + ext); f.write_bytes(raw)
+                print(f"SAVED: {f} ({len(raw)} bytes)"); saved += 1
+            for m in body.get("missing_images") or []: note(f"MISSING: {cid} image {m.get('index')}: {m.get('message')}")
+        else:
+            f = out_dir / f"{cid}.json"; f.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8"); saved += 1
+    if results is not None:
+        f = out_dir / f"{bid}.results.json"; f.write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+        print(f"SAVED: {f} ({len(results)} results, {saved} saved, {failed} failed)")
+    cost = (b.get("usage") or {}).get("cost")
+    if cost is not None:
+        print(f"COST: {_usd(cost)}")
+        SPEND.model = SPEND.model or b.get("model")
+        spend_record(float(cost), ("batch_id", bid), units=max(1, saved))
+
+def cmd_spend(http, cfg, a):
+    """Report spend from the ledger; first fill in costs OpenRouter has posted since."""
+    es = ledger_entries()
+    pend = [e for e in es if e.get("cost") is None and e.get("generation_id")][-20:]
+    for e in pend:
+        try:
+            d = http.json("GET", f"/generation?id={e['generation_id']}", timeout=30).get("data", {})
+            c = d.get("total_cost")
+            if c is not None: ledger_settle("generation_id", e["generation_id"], float(c))
+        except SystemExit: pass
+    es = ledger_entries()
+    if a.run: es = [e for e in es if e.get("run") == a.run]
+    if a.since: es = [e for e in es if (e.get("ts") or "") >= a.since]
+    def tot(rows): return sum(float(e["cost"]) for e in rows if e.get("cost") is not None)
+    pending = [e for e in es if e.get("cost") is None]
+    print(f"ledger: {ledger_path()}")
+    print(f"calls: {len(es)}, spent: {_usd(tot(es))}" + (f", not posted yet: {len(pending)} (estimated {_usd(sum(float(e.get('estimate') or 0) for e in pending))})" if pending else ""))
+    by = {}
+    for e in es: by.setdefault((e.get("run") or "-", e.get("model") or "?"), []).append(e)
+    for (run, model), rows in sorted(by.items()):
+        print(f"  run {run:<20} {model:<45} {len(rows):>4} calls  {_usd(tot(rows))}")
+    if SPEND.cap is not None and a.run: print(f"cap: {_usd(SPEND.cap)}, left: {_usd(max(0.0, SPEND.cap - run_spent(a.run)))}")
+    try:
+        c = http.json("GET", "/credits", timeout=30).get("data", {})
+        if c: print(f"credits: {c.get('total_credits', 0) - c.get('total_usage', 0):.2f} USD left")
+    except SystemExit: pass
 
 KEY_SKILL_MD = """---
 name: openrouter-key
@@ -968,7 +1369,9 @@ def main():
         if out: p.add_argument("--out", help="output file (extension picked automatically if missing)")
         p.add_argument("--extra", help="JSON (or a JSON file) merged into the request body, for any provider-specific option")
         p.add_argument("--refresh", action="store_true", help="refresh the cached model catalog first")
-        p.add_argument("--dry-run", action="store_true", help="print the request instead of sending it")
+        p.add_argument("--dry-run", action="store_true", help="print the request and the estimate instead of sending it")
+        p.add_argument("--max-usd", type=float, help="spend cap in USD for this call, or for the whole --run (refuses calls that would pass it)")
+        p.add_argument("--run", help="name of a run: the cap and the ledger count every call with this name together")
 
     p = sub.add_parser("image", help="generate or edit an image"); p.add_argument("prompt")
     p.add_argument("--aspect"); p.add_argument("--resolution", help="512 | 1K | 2K | 4K | 8K ... (model-dependent)")
@@ -1031,14 +1434,34 @@ def main():
     p = sub.add_parser("cost", help="look up the cost of a generation id (e.g. from tts)"); p.add_argument("generation_id")
     p.add_argument("--max-wait", type=int, default=90)
 
+    p = sub.add_parser("batch-images", help="submit many image prompts as an OpenRouter batch (about half price, within 24 h)")
+    p.add_argument("file", help="prompts: JSON list, JSONL {id, prompt, aspect, resolution, extra}, or one prompt per line")
+    p.add_argument("--aspect"); p.add_argument("--resolution")
+    p.add_argument("--out-dir", help="folder for manifests and, with --wait, the images (default: current folder)")
+    p.add_argument("--chunk", type=int, default=100, help="images per batch (OpenRouter allows 100 by default)")
+    p.add_argument("--provider", help="pin a provider slug, e.g. google-ai-studio")
+    p.add_argument("--wait", action="store_true", help="wait for the batch and download the images")
+    p.add_argument("--max-wait", type=int, default=3600); p.add_argument("--poll", type=int, default=60); common(p, out=False)
+
+    p = sub.add_parser("batch-status", help="check a batch; when done, download its images or results"); p.add_argument("batch_id")
+    p.add_argument("--out-dir"); p.add_argument("--wait", action="store_true")
+    p.add_argument("--max-wait", type=int, default=3600); p.add_argument("--poll", type=int, default=60)
+    p.add_argument("--run"); p.add_argument("--max-usd", type=float); p.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+
+    p = sub.add_parser("spend", help="what this machine spent through the skill (ledger), by run and model, and credits left")
+    p.add_argument("--run", help="only this run"); p.add_argument("--since", help="only from this UTC date, e.g. 2026-12-18")
+    p.add_argument("--max-usd", type=float, help=argparse.SUPPRESS)
+
     a = ap.parse_args()
     cfg = load_config()
+    SPEND.setup(a, cfg)
     key, _ = find_key(a.key_file)
     http = Http(key)
     {"image": cmd_image, "video": cmd_video, "video-status": cmd_video_status, "tts": cmd_tts,
      "transcribe": cmd_transcribe, "music": cmd_music, "chat": cmd_chat, "embed": cmd_embed,
      "raw": cmd_raw, "models": cmd_models, "resolve": cmd_resolve, "doctor": cmd_doctor, "cost": cmd_cost,
-     "setup-key": cmd_setup_key}[a.cmd](http, cfg, a)
+     "setup-key": cmd_setup_key, "batch-images": cmd_batch_images, "batch-status": cmd_batch_status,
+     "spend": cmd_spend}[a.cmd](http, cfg, a)
 
 if __name__ == "__main__":
     main()
